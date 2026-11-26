@@ -1,7 +1,7 @@
 # gui.py
 """Interfejs graficzny aplikacji"""
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 from admin_panel import AdminPanel
 from config import Config
@@ -11,8 +11,7 @@ from stats_manager import StatsManager
 # Hasło dostępu do panelu konfiguracji.
 # UWAGA: wpisane w kodzie źródłowym daje ochronę wyłącznie "przed pomyłką",
 # nie przed osobą, która ma dostęp do plików aplikacji. Docelowo powinno
-# trafić do config.json jako skrót (hash) albo zostać zastąpione listą
-# HRID-ów uprawnionych administratorów.
+# trafić do config.json jako skrót (hash).
 ADMIN_PASSWORD = "reconext2026"
 
 
@@ -21,7 +20,6 @@ class HiPotTesterApp:
     def __init__(self, root):
         self.root = root
         self.config = Config()
-        self.current_user = None
         self.test_screen = None
 
         # POPRAWKA: konstruktor StatsManager tworzył katalogi na dysku
@@ -31,7 +29,9 @@ class HiPotTesterApp:
 
         self._setup_window()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
-        self._show_login_screen()
+        # Logowanie HRID usunięte — aplikacja startuje od razu na ekranie
+        # wyboru modelu i skanowania SN.
+        self._build_scan_view()
 
     def _make_stats(self):
         try:
@@ -71,80 +71,8 @@ class HiPotTesterApp:
             pass
 
     # ------------------------------------------------------------------ #
-    # EKRAN LOGOWANIA                                                      #
-    # ------------------------------------------------------------------ #
-    def _show_login_screen(self):
-        self.login_frame = tk.Frame(self.root, bg=self.config.COLOR_BG)
-        self.login_frame.pack(expand=True, fill=tk.BOTH)
-
-        header = tk.Frame(self.login_frame, bg=self.config.COLOR_PRIMARY, height=120)
-        header.pack(fill=tk.X)
-        header.pack_propagate(False)
-        tk.Label(header, text="Reconext Hi-Pot PSU",
-                 bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
-                 font=("Arial", 28, "bold")).pack(pady=25)
-
-        center = tk.Frame(self.login_frame, bg=self.config.COLOR_BG)
-        center.pack(expand=True)
-
-        panel = tk.Frame(center, bg=self.config.COLOR_WHITE,
-                         relief=tk.RAISED, borderwidth=2)
-        panel.pack(padx=50, pady=50)
-
-        tk.Label(panel, text="Logowanie Operatora",
-                 bg=self.config.COLOR_WHITE, fg=self.config.COLOR_PRIMARY,
-                 font=("Arial", 20, "bold")).pack(pady=(30, 20))
-
-        tk.Label(panel, text="Wprowadź HRID:",
-                 bg=self.config.COLOR_WHITE, fg="#333333",
-                 font=("Arial", 12)).pack(pady=(10, 5))
-
-        self.hrid_entry = tk.Entry(panel, font=("Arial", 14), width=20,
-                                   justify="center", relief=tk.SOLID, borderwidth=2)
-        self.hrid_entry.pack(pady=10, padx=50)
-        self.hrid_entry.focus()
-        self.hrid_entry.bind("<Return>", lambda e: self._attempt_login())
-
-        self.error_label = tk.Label(panel, text="", bg=self.config.COLOR_WHITE,
-                                    fg=self.config.COLOR_ERROR, font=("Arial", 10))
-        self.error_label.pack()
-
-        login_btn = tk.Button(panel, text="ZALOGUJ",
-                              bg=self.config.COLOR_ACCENT,
-                              fg=self.config.COLOR_WHITE,
-                              font=("Arial", 14, "bold"),
-                              width=15, height=2, relief=tk.FLAT,
-                              cursor="hand2", command=self._attempt_login)
-        login_btn.pack(pady=(10, 30), padx=50)
-        login_btn.bind("<Enter>", lambda e: login_btn.config(bg="#66BB6A"))
-        login_btn.bind("<Leave>", lambda e: login_btn.config(bg=self.config.COLOR_ACCENT))
-
-    def _attempt_login(self):
-        hrid = self.hrid_entry.get().strip()
-        if not hrid:
-            self.error_label.config(text="Pole HRID nie może być puste!")
-            return
-        # Porównanie bez rozróżniania wielkości liter — skaner i klawiatura
-        # potrafią dać różny wynik dla HRID-ów alfanumerycznych (np. "TEST").
-        allowed = {str(u).strip().upper() for u in self.config.AUTHORIZED_USERS}
-        if hrid.upper() in allowed:
-            self.current_user = hrid
-            self._login_success()
-        else:
-            self.error_label.config(text="Nieprawidłowy HRID! Brak autoryzacji.")
-            self.hrid_entry.delete(0, tk.END)
-            self.hrid_entry.focus()
-
-    def _login_success(self):
-        self.login_frame.destroy()
-        self._create_main_app()
-
-    # ------------------------------------------------------------------ #
     # GŁÓWNA APLIKACJA                                                     #
     # ------------------------------------------------------------------ #
-    def _create_main_app(self):
-        self._build_scan_view()
-
     def _build_scan_view(self):
         self._create_header()
 
@@ -455,7 +383,7 @@ class HiPotTesterApp:
         from test_screen import TestScreen
         self._transition_pending = False
         self.test_screen = TestScreen(self.root, self.config, serial, model_info,
-                                      self.current_user, app_ref=self, stats=self.stats)
+                                      app_ref=self, stats=self.stats)
         self.test_screen.show()
 
     # ------------------------------------------------------------------ #
@@ -480,17 +408,11 @@ class HiPotTesterApp:
                  bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
                  font=("Arial", 22, "bold")).pack(side=tk.LEFT, padx=20, pady=15)
 
-        logout_btn = tk.Button(header, text="Wyloguj",
-                               bg=self.config.COLOR_ERROR,
-                               fg=self.config.COLOR_WHITE,
-                               font=("Arial", 10, "bold"),
-                               relief=tk.FLAT, cursor="hand2",
-                               command=self._logout)
-        logout_btn.pack(side=tk.RIGHT, padx=10, pady=20)
-
-        tk.Label(header, text=f"Operator: {self.current_user}",
-                 bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
-                 font=("Arial", 12, "bold")).pack(side=tk.RIGHT, padx=20, pady=15)
+        station = self.stats.station if self.stats else ""
+        if station:
+            tk.Label(header, text=f"Stanowisko: {station}",
+                     bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
+                     font=("Arial", 12, "bold")).pack(side=tk.RIGHT, padx=20, pady=15)
 
     def _create_footer(self):
         footer = tk.Frame(self.root, bg=self.config.COLOR_PRIMARY, height=40)
@@ -499,25 +421,3 @@ class HiPotTesterApp:
         tk.Label(footer, text="Autor: Kacper Urbanowicz",
                  bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
                  font=("Arial", 10, "bold")).pack(side=tk.RIGHT, padx=20, pady=10)
-
-    def _logout(self):
-        if self.test_screen is not None and getattr(self.test_screen, "test_running", False):
-            messagebox.showwarning("Test w toku",
-                                   "Nie można się wylogować podczas testu.",
-                                   parent=self.root)
-            return
-        if self.stats:
-            try:
-                self.stats.flush()
-            except Exception:
-                pass
-        for seq in ("<Control-Alt-d>", "<Control-Alt-D>"):
-            try:
-                self.root.unbind(seq)
-            except Exception:
-                pass
-        self.current_user = None
-        self.test_screen = None
-        for widget in self.root.winfo_children():
-            widget.destroy()
-        self._show_login_screen()

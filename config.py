@@ -37,21 +37,8 @@ class Config:
     # Ile dni wstecz szukać SN w dzienniku wyników, żeby zapytać o retest.
     DUPLICATE_LOOKBACK_DAYS = 7
 
-    # Autoryzowani operatorzy (fallback — nadpisywane z operators.json)
-    AUTHORIZED_USERS = [
-        "44963","12100667","81705","45216","45061","12100171","12100741",
-        "81560","81563","81564","45233","12101333","12101111","12100174",
-        "12100475","12101090","12100587","12101094","45016","TEST",
-        "12100524","12101639","12101644","45466","12100269","12101487",
-        "45518","12101673"
-    ]
-
     def __init__(self):
-        sm = SettingsManager()
-        # Kopia listy — bez tego panel administratora modyfikowałby
-        # atrybut KLASY, wspólny dla wszystkich instancji Config.
-        self.AUTHORIZED_USERS = list(sm.load_operators(Config.AUTHORIZED_USERS))
-        sm.load_config(self)
+        SettingsManager().load_config(self)
 
         # Ścieżka względna ("logs") musi być liczona od katalogu aplikacji,
         # a nie od katalogu roboczego procesu.

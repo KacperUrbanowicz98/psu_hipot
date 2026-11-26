@@ -7,9 +7,13 @@ Zmiana wyznaczana z godziny:
     II  → 14:00 – 21:59
     III → 22:00 – 05:59 (przez noc)
 
-Pliki raportów zmianowych:
-    <LOG_DIR>\\Shift Reports\\<HRID>\\shift_<nr>_<RRRR-MM-DD>.txt
+Pliki raportów zmianowych (jeden na stanowisko i zmianę):
+    <LOG_DIR>\\Shift Reports\\<STANOWISKO>\\shift_<nr>_<RRRR-MM-DD>.txt
     (data = dzień ROZPOCZĘCIA zmiany)
+
+    Logowanie HRID zostało usunięte — wcześniej pliki były per operator
+    (Shift Reports\\<HRID>\\...). Te stare pliki są tylko odczytywane
+    i pokazywane w statystykach jako "Poprzednia wersja".
 
 Zmiana względem poprzedniej wersji:
     Licznik zmiany nie jest już utrzymywany w pamięci i "dopisywany" do pliku
@@ -20,15 +24,13 @@ Zmiana względem poprzedniej wersji:
     eksportem przeliczanym od zera po każdym teście.
 
     Pliki zapisane przez nową wersję mają znacznik JOURNAL_MARKER. Pliki bez
-    znacznika pochodzą ze starej wersji (np. zmiana, w trakcie której
-    wdrożono aktualizację) — ich liczby są doliczane jako "baza", żeby nic
-    nie zginęło przy przejściu.
+    znacznika pochodzą ze starej wersji.
 """
 import os
 import re
 import tempfile
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 SHIFTS = [
     (1, "I",   6,  14),   # (numer, nazwa, start_h, end_h)
@@ -38,7 +40,6 @@ SHIFTS = [
 
 SHIFT_REPORTS_SUBDIR = "Shift Reports"
 JOURNAL_MARKER = "Źródło: dziennik wyników"
-LEGACY_SUFFIX = "_legacy"
 
 _SHIFT_HDR_RE = re.compile(r'(\S+)\s*\(([^)]+)\)')
 _SHIFT_FILE_RE = re.compile(
@@ -174,61 +175,36 @@ def parse_shift_file(filepath: str) -> dict:
 # ŚCIEŻKI                                                                 #
 # ---------------------------------------------------------------------- #
 def safe_name(name: str) -> str:
-    """HRID trafia do nazwy katalogu — odetnij znaki niedozwolone w NTFS."""
+    """Nazwa trafia do nazwy katalogu — odetnij znaki niedozwolone w NTFS."""
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or ""))[:64] or "UNKNOWN"
 
 
-def shift_dir(log_dir: str, operator: str) -> str:
-    return os.path.join(log_dir, SHIFT_REPORTS_SUBDIR, safe_name(operator))
+def shift_dir(log_dir: str, station: str) -> str:
+    return os.path.join(log_dir, SHIFT_REPORTS_SUBDIR, safe_name(station))
 
 
-def shift_report_path(log_dir: str, operator: str, num: int, start: datetime) -> str:
-    return os.path.join(shift_dir(log_dir, operator),
+def shift_report_path(log_dir: str, station: str, num: int, start: datetime) -> str:
+    return os.path.join(shift_dir(log_dir, station),
                         f"shift_{num}_{start:%Y-%m-%d}.txt")
 
 
 # ---------------------------------------------------------------------- #
 # DANE ZE STAREJ WERSJI (bez znacznika dziennika)                         #
 # ---------------------------------------------------------------------- #
-def _legacy_files_for(folder: str, num: int, start: datetime) -> List[str]:
-    out = []
-    try:
-        names = os.listdir(folder)
-    except Exception:
-        return out
-    key_date = f"{start:%Y-%m-%d}"
-    for n in names:
-        m = _SHIFT_FILE_RE.match(n)
-        if m and int(m.group(1)) == num and m.group(2) == key_date:
-            out.append(os.path.join(folder, n))
-    return out
-
-
-def legacy_shift_base(log_dir: str, operator: str, num: int,
-                      start: datetime) -> dict:
-    """Suma plików zmiany zapisanych przez starą wersję (bez znacznika)."""
-    parts = []
-    for path in _legacy_files_for(shift_dir(log_dir, operator), num, start):
-        d = parse_shift_file(path)
-        if d and not d.get("journal"):
-            parts.append(d)
-    return merge_summaries(*parts)
-
-
-def legacy_shift_reports_for_day(log_dir: str, day: date) -> Dict[str, Dict[str, dict]]:
+def legacy_shift_reports_for_day(log_dir: str, day: date) -> Dict[str, dict]:
     """
-    {HRID: {nazwa_zmiany: dane}} — tylko pliki ze starej wersji
-    (bez znacznika dziennika), dla zmian rozpoczętych w dniu `day`.
+    {nazwa_zmiany: dane} — suma plików starej wersji (per HRID, bez znacznika
+    dziennika) dla zmian rozpoczętych w dniu `day`.
     """
-    out: Dict[str, Dict[str, dict]] = {}
+    out: Dict[str, dict] = {}
     root = os.path.join(log_dir, SHIFT_REPORTS_SUBDIR)
     try:
-        hrids = sorted(os.listdir(root))
+        subdirs = sorted(os.listdir(root))
     except Exception:
         return out
     key_date = day.strftime("%Y-%m-%d")
-    for hrid in hrids:
-        folder = os.path.join(root, hrid)
+    for sub in subdirs:
+        folder = os.path.join(root, sub)
         if not os.path.isdir(folder):
             continue
         try:
@@ -243,12 +219,10 @@ def legacy_shift_reports_for_day(log_dir: str, day: date) -> Dict[str, Dict[str,
             if not d or d.get("journal"):
                 continue
             _, name, s, e = shift_bounds(int(m.group(1)), day)
-            per = out.setdefault(hrid, {})
-            prev = per.get(name)
-            merged = merge_summaries(prev, d) if prev else merge_summaries(d)
+            merged = merge_summaries(out.get(name), d)
             merged["shift_name"] = name
             merged["hours"] = hours_text(s, e)
-            per[name] = merged
+            out[name] = merged
     return out
 
 
@@ -273,39 +247,18 @@ def _atomic_write(path: str, text: str):
         raise
 
 
-def _preserve_legacy(path: str):
-    """
-    Plik zmiany ze starej wersji (bez znacznika) zostaje przemianowany na
-    *_legacy.txt — jego liczby są dalej doliczane, a nowy plik może zostać
-    zapisany bez utraty dorobku zmiany.
-    """
-    if not os.path.exists(path):
-        return
-    d = parse_shift_file(path)
-    if not d or d.get("journal"):
-        return
-    base = path[:-4] + LEGACY_SUFFIX
-    target, i = base + ".txt", 2
-    while os.path.exists(target):
-        target = f"{base}_{i}.txt"
-        i += 1
-    os.replace(path, target)
-    print(f"[SHIFT] Plik starej wersji zachowany jako {target}")
-
-
-def write_shift_report(log_dir: str, operator: str, num: int, name: str,
+def write_shift_report(log_dir: str, station: str, num: int, name: str,
                        start: datetime, end: datetime, journal_summary: dict) -> str:
     """
-    Przelicza i zapisuje plik zmiany: dziennik + ewentualna baza ze starej
-    wersji. Zwraca ścieżkę. Wyjątek przy błędzie zapisu.
+    Zapisuje plik zmiany stanowiska przeliczony z dziennika.
+    Zwraca ścieżkę. Wyjątek przy błędzie zapisu.
     """
-    path = shift_report_path(log_dir, operator, num, start)
+    path = shift_report_path(log_dir, station, num, start)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _preserve_legacy(path)
-    s = merge_summaries(journal_summary, legacy_shift_base(log_dir, operator, num, start))
+    s = merge_summaries(journal_summary)
 
     lines = [
-        f"HRID:       {operator}",
+        f"Stanowisko: {station}",
         f"Zmiana:     {name}  ({hours_text(start, end)})",
         f"Data:       {start:%Y-%m-%d}",
         "",

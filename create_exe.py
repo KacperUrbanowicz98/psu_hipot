@@ -53,7 +53,7 @@ def main():
         sys.exit(1)
 
     sep = ";" if os.name == "nt" else ":"
-    data_files = ["models.json", "operators.json", "config.json"]
+    data_files = ["models.json", "config.json"]
     extra_data_args = []
     for f in data_files:
         if os.path.exists(f):
@@ -122,7 +122,7 @@ def main():
             print(f"    Uruchamiaj: {os.path.abspath(exe_path)}")
             print(f"    Rozmiar EXE: {size_mb:.1f} MB")
             print("\n[!] WAŻNE: kopiuj cały folder 'Hi-Pot PSU', nie sam .exe!")
-            print("[!] Pliki config.json / operators.json / models.json oraz")
+            print("[!] Pliki config.json / models.json oraz")
             print("    journal_pending.csv (zaległe wpisy statystyk) powstają")
             print("    OBOK pliku .exe — tam też ich szukaj przy migracji.")
         else:

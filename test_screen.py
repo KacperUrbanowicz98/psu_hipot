@@ -30,8 +30,9 @@ Najważniejsze poprawki względem wersji pierwotnej opisane są komentarzami
      testu — GUI nie zamiera na dysku sieciowym.
  12. Błąd komunikacji w trakcie testu wysyła STOP do Chromy (wysokie
      napięcie nie zostaje włączone).
- 13. Licznik na ekranie pokazuje wyniki operatora na bieżącej zmianie
+ 13. Licznik na ekranie pokazuje wyniki stanowiska na bieżącej zmianie
      (z dziennika), zgodnie z nagłówkiem "Zmiana ...".
+ 14. Logowanie HRID usunięte — statystyki są per stanowisko (nazwa komputera).
 """
 import os
 import queue
@@ -44,9 +45,8 @@ from tkinter import messagebox, ttk
 
 from logger import save_report
 from result_validator import INVALID, PASS, RunEvidence, validate
-from shift_stats import (get_current_shift, legacy_shift_base, merge_summaries,
-                         write_shift_report)
-from stats_manager import TestRecord, summarize
+from shift_stats import get_current_shift, write_shift_report
+from stats_manager import LEGACY_GROUP, TestRecord, station_name, summarize
 
 # Ile kolejnych nieudanych transakcji RS232 uznajemy za zerwaną komunikację
 MAX_COMM_ERRORS = 15
@@ -56,15 +56,15 @@ TEST_GRACE_SECONDS = 5.0
 
 class TestScreen:
 
-    def __init__(self, parent, config, serial_number, model_info, operator,
+    def __init__(self, parent, config, serial_number, model_info,
                  app_ref=None, stats=None):
         self.parent        = parent
         self.config        = config
         self.serial_number = serial_number
         self.model_info    = model_info
-        self.operator      = operator
         self.app_ref       = app_ref
-        self.stats         = stats            # StatsManager (dzienne)
+        self.stats         = stats            # StatsManager (dziennik wyników)
+        self.station       = stats.station if stats is not None else station_name()
 
         self.device       = None
         self.test_running = False
@@ -137,7 +137,6 @@ class TestScreen:
 
         self._counter_busy = False
         self._counter_after_id = None
-        self._legacy_base_cache = {}
 
         self._prev_close_handler = None
 
@@ -280,7 +279,7 @@ class TestScreen:
                  bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
                  font=("Arial", 22, "bold")).pack(side=tk.LEFT, padx=20, pady=15)
 
-        tk.Label(header_frame, text=f"Operator: {self.operator}",
+        tk.Label(header_frame, text=f"Stanowisko: {self.station}",
                  bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
                  font=("Arial", 12, "bold")).pack(side=tk.RIGHT, padx=20, pady=15)
 
@@ -852,7 +851,7 @@ class TestScreen:
 
     def update_counter(self):
         """
-        Licznik operatora na bieżącej zmianie — liczony w tle z dziennika.
+        Licznik stanowiska na bieżącej zmianie — liczony w tle z dziennika.
 
         POPRAWKA: wcześniej obok nagłówka "Zmiana II" wyświetlane były liczby
         DZIENNE ze wszystkich stanowisk, liczone z plików TXT w folderze IFS
@@ -869,14 +868,13 @@ class TestScreen:
         if not self.stats or self._counter_busy:
             return
         self._counter_busy = True
-        stats, operator, log_dir = self.stats, self.operator, self.config.LOG_DIR
+        stats, station = self.stats, self.station
 
         def worker():
             summary, recent = None, []
             try:
-                recs = stats.shift_records(operator, start, end)
-                summary = merge_summaries(summarize(recs),
-                                          self._legacy_base(log_dir, num, start))
+                recs = stats.station_records(station, start, end)
+                summary = summarize(recs)
                 recent = recs[-5:]
             except Exception as e:
                 print(f"[STATS] Błąd liczenia zmiany: {e}")
@@ -886,17 +884,6 @@ class TestScreen:
                 self._ui(self._apply_counter, summary, recent)
 
         threading.Thread(target=worker, daemon=True).start()
-
-    def _legacy_base(self, log_dir, num, start) -> dict:
-        """Liczby zmiany zapisane przez starą wersję (dzień wdrożenia) — raz na zmianę."""
-        key = (log_dir, self.operator, num, start)
-        if key not in self._legacy_base_cache:
-            try:
-                self._legacy_base_cache[key] = legacy_shift_base(
-                    log_dir, self.operator, num, start)
-            except Exception:
-                return {}
-        return self._legacy_base_cache[key]
 
     def _periodic_counter(self):
         """Odświeżenie co 60 s — przełom zmiany i wyniki z innych stanowisk."""
@@ -917,8 +904,8 @@ class TestScreen:
         self._cfg(self.lbl_fail,  text=str(summary.get("failed", 0)))
         self._cfg(self.lbl_retests, text=str(summary.get("retests", 0)))
 
-        # Po wejściu na ekran historia była pusta, choć operator testował
-        # wcześniej na tej zmianie — uzupełnij ją raz z dziennika.
+        # Po wejściu na ekran historia była pusta, choć na stanowisku
+        # testowano wcześniej na tej zmianie — uzupełnij ją raz z dziennika.
         if not self._history_seeded:
             self._history_seeded = True
             if recent and not self._recent_results:
@@ -928,6 +915,12 @@ class TestScreen:
                     "result": r.result, "duplicate": r.retest,
                 } for r in recent]
                 self._refresh_history_panel()
+
+    @staticmethod
+    def _group_label(group: str) -> str:
+        if group == LEGACY_GROUP:
+            return "Poprzednia wersja (dane sprzed usunięcia HRID)"
+        return f"Stanowisko: {group}"
 
     # ------------------------------------------------------------------ #
     # STATYSTYKI DZIENNE                                                   #
@@ -1025,10 +1018,11 @@ class TestScreen:
                          font=("Arial", 11)).pack(pady=30)
                 return
 
-            for hrid, rows in data:
+            for grp, rows in data:
                 hf = tk.Frame(scroll_shifts, bg=self.config.COLOR_PRIMARY)
                 hf.pack(fill=tk.X, pady=(12, 0))
-                tk.Label(hf, text=f"  HRID: {hrid}", bg=self.config.COLOR_PRIMARY,
+                tk.Label(hf, text=f"  {self._group_label(grp)}",
+                         bg=self.config.COLOR_PRIMARY,
                          fg="white", font=("Arial", 12, "bold")
                          ).pack(side=tk.LEFT, padx=10, pady=6)
 
@@ -1143,7 +1137,7 @@ class TestScreen:
                 return
 
             grand = {"total": 0, "pass": 0, "fail": 0}
-            for op, rows in data.items():
+            for grp, rows in data.items():
                 op_total = sum(r["total"] for r in rows)
                 op_pass  = sum(r["pass"] for r in rows)
                 op_fail  = sum(r["fail"] for r in rows)
@@ -1153,7 +1147,7 @@ class TestScreen:
 
                 oh = tk.Frame(scroll_daily, bg=self.config.COLOR_PRIMARY)
                 oh.pack(fill=tk.X, pady=(10, 0))
-                tk.Label(oh, text=f"  Operator: {op}   Razem: {op_total}   "
+                tk.Label(oh, text=f"  {self._group_label(grp)}   Razem: {op_total}   "
                                   f"PASS: {op_pass}   FAIL: {op_fail}",
                          bg=self.config.COLOR_PRIMARY, fg="white",
                          font=("Arial", 11, "bold")).pack(side=tk.LEFT, padx=10, pady=5)
@@ -1524,7 +1518,7 @@ class TestScreen:
             now = datetime.now()
             rec = TestRecord(
                 timestamp=now, station=self.stats.station,
-                operator=str(self.operator), model=model_key,
+                model=model_key,
                 mode=str(p.get("mode", "AC")), serial=serial,
                 result=verdict.result, retest=is_dup,
                 error_code=str(verdict.error_code or ""),
@@ -1536,8 +1530,8 @@ class TestScreen:
             # w pamięci, który potrafił nadpisać plik zerami).
             try:
                 num, name, start, end = get_current_shift(now)
-                summary = self.stats.shift_summary(self.operator, start, end)
-                write_shift_report(self.config.LOG_DIR, self.operator,
+                summary = self.stats.shift_summary(self.station, start, end)
+                write_shift_report(self.config.LOG_DIR, self.station,
                                    num, name, start, end, summary)
             except Exception as e:
                 print(f"[SHIFT] Nie udało się zapisać pliku zmiany: {e}")
@@ -1639,7 +1633,6 @@ class TestScreen:
         Zwraca (ok, komunikat, ścieżka_pliku).
         """
         kwargs = dict(
-            operator=self.operator,
             program=self.model_info["model_key"],
             serial=self.serial_number,
             mode=p.get("mode", "AC"),
@@ -1759,8 +1752,7 @@ class TestScreen:
                     last = recs[-1]
                     return {"found": True, "where": "journal", "count": len(recs),
                             "last_time": last.timestamp.strftime("%d.%m.%Y %H:%M"),
-                            "last_result": last.result, "station": last.station,
-                            "operator": last.operator}
+                            "last_result": last.result, "station": last.station}
             except Exception as e:
                 print(f"[DUP] Błąd odczytu dziennika: {e}")
 
@@ -1769,7 +1761,7 @@ class TestScreen:
             if str(entry.get("serial", "")).upper() == serial:
                 return {"found": True, "where": "session", "count": 1,
                         "last_time": entry["time"], "last_result": entry["result"],
-                        "station": "", "operator": ""}
+                        "station": ""}
 
         # 3. Raporty TXT jeszcze nieodebrane przez IFS (np. ze stanowisk ze
         #    starszą wersją aplikacji, która nie prowadzi dziennika).
@@ -1803,7 +1795,7 @@ class TestScreen:
                 "last_time": latest_ts.strftime("%d.%m.%Y %H:%M"),
                 "last_result": parse_result_from_file(
                     os.path.join(log_dir, latest_fname)),
-                "station": "", "operator": ""}
+                "station": ""}
 
     def _check_duplicate_async(self, serial: str):
         """Sprawdza SN w tle — nie blokuje GUI."""
@@ -1836,8 +1828,6 @@ class TestScreen:
         details = f"Ostatni test: {dup.get('last_time')}"
         if dup.get("station"):
             details += f", stanowisko {dup['station']}"
-        if dup.get("operator"):
-            details += f", operator {dup['operator']}"
         if dup.get("last_result"):
             details += f" — wynik {dup['last_result']}"
 

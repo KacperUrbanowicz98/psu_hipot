@@ -46,7 +46,7 @@ def _unique_path(log_dir: str, serial: str, now: datetime) -> str:
     return path
 
 
-def save_report(operator: str, program: str, serial: str,
+def save_report(program: str, serial: str,
                 mode: str, vtm: float, im: float,
                 low: float, high: float,
                 result: str, error_code: str = "",

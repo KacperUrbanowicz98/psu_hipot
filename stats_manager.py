@@ -25,9 +25,12 @@ Gdy dysk sieciowy jest niedostępny, wiersz trafia do pliku
 journal_pending.csv obok aplikacji i jest przenoszony na dysk przy
 pierwszym udanym zapisie. Odczyty uwzględniają oba miejsca.
 
+Statystyki są grupowane wg STANOWISKA (nazwa komputera) — logowanie
+operatorów (HRID) zostało usunięte.
+
 Zasady liczenia (wszędzie takie same):
   * PASS / FAIL  — pierwszy test danego SN (retest = 0),
-  * RETEST       — każdy kolejny test SN potwierdzony przez operatora
+  * RETEST       — każdy kolejny test SN potwierdzony przez operatora w oknie retestu
                    jako retest (wynik retestu nie zmienia PASS/FAIL),
   * Razem        — PASS + FAIL (liczba sztuk).
 """
@@ -49,8 +52,9 @@ STATS_SUBDIR = "Daily PSU Hi-Pot stats"
 JOURNAL_PREFIX = "journal_"
 PENDING_FILE = "journal_pending.csv"
 
-FIELDS = ["timestamp", "station", "operator", "model", "mode", "serial",
+FIELDS = ["timestamp", "station", "model", "mode", "serial",
           "result", "retest", "error_code", "vtm_kv", "im_ma", "report"]
+LEGACY_GROUP = "Poprzednia wersja"
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -63,7 +67,6 @@ def station_name() -> str:
 class TestRecord:
     timestamp: datetime
     station: str
-    operator: str
     model: str
     mode: str
     serial: str
@@ -78,36 +81,36 @@ class TestRecord:
         return (self.timestamp.strftime(_TS_FMT), self.station, self.serial)
 
     def to_row(self) -> list:
-        return [self.timestamp.strftime(_TS_FMT), self.station, self.operator,
+        return [self.timestamp.strftime(_TS_FMT), self.station,
                 self.model, self.mode, self.serial, self.result,
                 "1" if self.retest else "0", self.error_code,
                 f"{self.vtm_kv:.3f}", f"{self.im_ma:.3f}", self.report]
 
     @classmethod
-    def from_row(cls, row: list) -> Optional["TestRecord"]:
-        if len(row) < 8 or row[0] == "timestamp":
-            return None
+    def from_fields(cls, f: Dict[str, str]) -> Optional["TestRecord"]:
+        """Wiersz jako słownik {kolumna: wartość} — wg nagłówka pliku."""
         try:
-            ts = datetime.strptime(row[0].strip(), _TS_FMT)
+            ts = datetime.strptime((f.get("timestamp") or "").strip(), _TS_FMT)
         except ValueError:
             return None
-        result = row[6].strip().upper()
-        if result not in ("PASS", "FAIL"):
+        result = (f.get("result") or "").strip().upper()
+        if result not in ("PASS", "FAIL") or not (f.get("serial") or "").strip():
             return None
 
-        def fl(i):
+        def fl(key):
             try:
-                return float(row[i])
-            except (IndexError, ValueError):
+                return float(f.get(key) or 0)
+            except ValueError:
                 return 0.0
 
-        return cls(timestamp=ts, station=row[1].strip(), operator=row[2].strip(),
-                   model=row[3].strip(), mode=row[4].strip() or "AC",
-                   serial=row[5].strip().upper(), result=result,
-                   retest=row[7].strip() == "1",
-                   error_code=row[8].strip() if len(row) > 8 else "",
-                   vtm_kv=fl(9), im_ma=fl(10),
-                   report=row[11].strip() if len(row) > 11 else "")
+        return cls(timestamp=ts, station=(f.get("station") or "").strip(),
+                   model=(f.get("model") or "").strip(),
+                   mode=(f.get("mode") or "").strip() or "AC",
+                   serial=f["serial"].strip().upper(), result=result,
+                   retest=(f.get("retest") or "").strip() == "1",
+                   error_code=(f.get("error_code") or "").strip(),
+                   vtm_kv=fl("vtm_kv"), im_ma=fl("im_ma"),
+                   report=(f.get("report") or "").strip())
 
 
 def summarize(records) -> dict:
@@ -164,7 +167,7 @@ class StatsManager:
                             f"{JOURNAL_PREFIX}{day:%Y-%m-%d}_{self.station}.csv")
 
     def flush(self):
-        """Wywoływane przy zamknięciu/wylogowaniu — próba wysłania zaległych wpisów."""
+        """Wywoływane przy zamknięciu aplikacji — próba wysłania zaległych wpisów."""
         with self._write_lock:
             self._flush_pending_locked()
 
@@ -271,10 +274,22 @@ class StatsManager:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _parse_file(path: str) -> List[TestRecord]:
+        """
+        Kolumny czytane wg nagłówka pliku — pliki zapisane przez wcześniejszą
+        wersję (z kolumną "operator") czytają się bez zmian.
+        """
         out = []
+        header = FIELDS
         with open(path, "r", encoding="utf-8", errors="ignore", newline="") as f:
             for row in csv.reader(f, delimiter=";"):
-                rec = TestRecord.from_row(row)
+                if not row:
+                    continue
+                if row[0].strip() == "timestamp":
+                    header = [c.strip() for c in row]
+                    continue
+                if len(row) < len(header) - 3:      # wiersz ucięty
+                    continue
+                rec = TestRecord.from_fields(dict(zip(header, row)))
                 if rec is not None:
                     out.append(rec)
         return out
@@ -355,36 +370,36 @@ class StatsManager:
     # ------------------------------------------------------------------ #
     # PODSUMOWANIA                                                        #
     # ------------------------------------------------------------------ #
-    def shift_records(self, operator: str, start: datetime,
-                      end: datetime) -> List[TestRecord]:
-        op = str(operator or "").strip().upper()
+    def station_records(self, station: str, start: datetime,
+                        end: datetime) -> List[TestRecord]:
+        st = str(station or "").strip().upper()
         return [r for r in self.records_between(start, end)
-                if r.operator.upper() == op]
+                if r.station.upper() == st]
 
-    def shift_summary(self, operator: str, start: datetime, end: datetime) -> dict:
-        return summarize(self.shift_records(operator, start, end))
+    def shift_summary(self, station: str, start: datetime, end: datetime) -> dict:
+        return summarize(self.station_records(station, start, end))
 
     def shifts_for_day(self, day: date) -> Dict[str, Dict[str, dict]]:
-        """{HRID: {nazwa_zmiany: podsumowanie}} dla zmian rozpoczętych w `day`."""
+        """{stanowisko: {nazwa_zmiany: podsumowanie}} dla zmian rozpoczętych w `day`."""
         out: Dict[str, Dict[str, dict]] = {}
         for num, _n, _s, _e in SHIFTS:
             _, name, start, end = shift_bounds(num, day)
-            by_op: Dict[str, list] = {}
+            by_st: Dict[str, list] = {}
             for r in self.records_between(start, end):
-                by_op.setdefault(r.operator, []).append(r)
-            for op, recs in by_op.items():
+                by_st.setdefault(r.station, []).append(r)
+            for st, recs in by_st.items():
                 s = summarize(recs)
                 s["shift_name"] = name
                 s["hours"] = hours_text(start, end)
-                out.setdefault(op, {})[name] = s
+                out.setdefault(st, {})[name] = s
         return out
 
-    def daily_by_operator(self, day: date) -> Dict[str, list]:
-        """{operator: [{model, mode, pass, fail, retest, total}]} — dziennik."""
+    def daily_by_station(self, day: date) -> Dict[str, list]:
+        """{stanowisko: [{model, mode, pass, fail, retest}]} — dziennik."""
         start = datetime(day.year, day.month, day.day)
         rows: Dict[str, Dict[tuple, dict]] = {}
         for r in self.records_between(start, start + timedelta(days=1)):
-            e = rows.setdefault(r.operator, {}).setdefault(
+            e = rows.setdefault(r.station, {}).setdefault(
                 (r.model, r.mode), {"model": r.model, "mode": r.mode,
                                     "pass": 0, "fail": 0, "retest": 0})
             if r.retest:
@@ -393,7 +408,7 @@ class StatsManager:
                 e["pass"] += 1
             else:
                 e["fail"] += 1
-        return {op: list(v.values()) for op, v in rows.items()}
+        return {st: list(v.values()) for st, v in rows.items()}
 
     def legacy_daily(self, day: date) -> Dict[str, list]:
         """Plik stats_RRRR-MM-DD.json zapisywany przez poprzednią wersję."""
@@ -406,17 +421,19 @@ class StatsManager:
         except Exception as e:
             print(f"[STATS] Błąd odczytu {path}: {e}")
             return {}
-        out = {}
+        rows = []
         if not isinstance(raw, dict):
-            return out
-        for op, entries in raw.items():
+            return {}
+        # Stara wersja grupowała wg HRID — HRID nie jest już używany,
+        # więc całość trafia do jednej grupy "Poprzednia wersja".
+        for entries in raw.values():
             if not isinstance(entries, dict):
                 continue
-            out[op] = [{"model": e.get("model", "?"), "mode": e.get("mode", "AC"),
-                        "pass": int(e.get("pass", 0)), "fail": int(e.get("fail", 0)),
-                        "retest": int(e.get("retest", 0))}
-                       for e in entries.values() if isinstance(e, dict)]
-        return out
+            rows += [{"model": e.get("model", "?"), "mode": e.get("mode", "AC"),
+                      "pass": int(e.get("pass", 0)), "fail": int(e.get("fail", 0)),
+                      "retest": int(e.get("retest", 0))}
+                     for e in entries.values() if isinstance(e, dict)]
+        return {LEGACY_GROUP: rows} if rows else {}
 
     def daily_report(self, day: date) -> Dict[str, list]:
         """
@@ -425,39 +442,38 @@ class StatsManager:
         więc suma nie liczy niczego podwójnie (dzień wdrożenia).
         """
         merged: Dict[str, Dict[tuple, dict]] = {}
-        for src in (self.legacy_daily(day), self.daily_by_operator(day)):
-            for op, rows in src.items():
+        for src in (self.legacy_daily(day), self.daily_by_station(day)):
+            for grp, rows in src.items():
                 for r in rows:
-                    e = merged.setdefault(op, {}).setdefault(
+                    e = merged.setdefault(grp, {}).setdefault(
                         (r["model"], r["mode"]),
                         {"model": r["model"], "mode": r["mode"],
                          "pass": 0, "fail": 0, "retest": 0})
                     for f in ("pass", "fail", "retest"):
                         e[f] += int(r.get(f, 0))
         out = {}
-        for op in sorted(merged):
-            rows = sorted(merged[op].values(), key=lambda x: (x["model"], x["mode"]))
+        for grp in sorted(merged, key=lambda g: (g == LEGACY_GROUP, g.upper())):
+            rows = sorted(merged[grp].values(), key=lambda x: (x["model"], x["mode"]))
             for r in rows:
                 r["total"] = r["pass"] + r["fail"]
-            out[op] = rows
+            out[grp] = rows
         return out
 
     def shift_report_for_day(self, day: date) -> list:
-        """[(HRID, [dane_zmiany, ...])] — dziennik + pliki starej wersji."""
+        """[(stanowisko, [dane_zmiany, ...])] — dziennik + pliki starej wersji."""
         from shift_stats import legacy_shift_reports_for_day
-        journal = self.shifts_for_day(day)
+        groups = dict(self.shifts_for_day(day))
         legacy = legacy_shift_reports_for_day(self.log_dir, day)
+        if legacy:
+            groups[LEGACY_GROUP] = legacy
         order = {name: i for i, (_n, name, _s, _e) in enumerate(SHIFTS)}
         out = []
-        for hrid in sorted(set(journal) | set(legacy), key=str.upper):
-            names = set(journal.get(hrid, {})) | set(legacy.get(hrid, {}))
+        for grp in sorted(groups, key=lambda g: (g == LEGACY_GROUP, g.upper())):
             rows = []
-            for name in sorted(names, key=lambda n: order.get(n, 99)):
-                j = journal.get(hrid, {}).get(name)
-                lg = legacy.get(hrid, {}).get(name)
-                m = merge_summaries(j, lg)
+            for name in sorted(groups[grp], key=lambda n: order.get(n, 99)):
+                m = merge_summaries(groups[grp][name])
                 m["shift_name"] = name
-                m["hours"] = (j or lg or {}).get("hours", "")
+                m["hours"] = groups[grp][name].get("hours", "")
                 rows.append(m)
-            out.append((hrid, rows))
+            out.append((grp, rows))
         return out

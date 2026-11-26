@@ -10,7 +10,6 @@ from config import Config
 config = Config()
 
 # ── MOCK danych — podstaw co chcesz pokazać ──────────────────
-FAKE_OPERATOR = "Jan Kowalski"
 FAKE_SERIAL = "SN-TEST-001"
 FAKE_MODEL = {
     "name": "Bose SoundLink Max",
@@ -57,7 +56,6 @@ if SHOW == "test_screen":
         config=config,
         serial_number=FAKE_SERIAL,
         model_info=FAKE_MODEL,
-        operator=FAKE_OPERATOR,
         app_ref=None)
     screen.show()
     # Podmień urządzenie na mock żeby nie próbowało łączyć się z COM
@@ -73,7 +71,6 @@ elif SHOW == "result_pass":
         config=config,
         serial_number=FAKE_SERIAL,
         model_info=FAKE_MODEL,
-        operator=FAKE_OPERATOR,
         app_ref=None)
     screen.show()
     screen.device = mock_device()
@@ -97,7 +94,6 @@ elif SHOW == "result_fail":
         config=config,
         serial_number=FAKE_SERIAL,
         model_info=FAKE_MODEL,
-        operator=FAKE_OPERATOR,
         app_ref=None)
     screen.show()
     screen.device = mock_device()
@@ -116,7 +112,6 @@ elif SHOW == "sn_dialog":
         config=config,
         serial_number=FAKE_SERIAL,
         model_info=FAKE_MODEL,
-        operator=FAKE_OPERATOR,
         app_ref=None)
     screen.show()
     screen.device = mock_device()
@@ -126,11 +121,11 @@ elif SHOW == "sn_dialog":
 
 elif SHOW == "admin":
     from admin_panel import AdminPanel
-    panel = AdminPanel(parent=root, config=config, app_ref=None)
+    panel = AdminPanel(parent=root, config=config)
     panel.show()
 
 elif SHOW == "gui":
-    from gui import MainApp
-    app = MainApp(root, config)
+    from gui import HiPotTesterApp
+    app = HiPotTesterApp(root)
 
 root.mainloop()

@@ -3,11 +3,9 @@
 import json
 import os
 import tempfile
-from typing import List
 
 from app_paths import data_path, seed_path
 
-OPERATORS_FILE = data_path("operators.json")
 CONFIG_FILE    = data_path("config.json")
 MODELS_FILE    = data_path("models.json")
 
@@ -54,37 +52,6 @@ def _read_json(path: str):
 
 
 class SettingsManager:
-
-    # ------------------------------------------------------------------ #
-    # OPERATORZY                                                          #
-    # ------------------------------------------------------------------ #
-    def load_operators(self, default_list: List[str]) -> List[str]:
-        try:
-            data = _read_json(OPERATORS_FILE)
-        except Exception as e:
-            print(f"[SETTINGS] Błąd odczytu {OPERATORS_FILE}: {e}")
-            return list(default_list)
-
-        if data is None:
-            self.save_operators(default_list)
-            return list(default_list)
-
-        users = data.get("authorized_users")
-        if not isinstance(users, list):
-            print(f"[SETTINGS] {OPERATORS_FILE}: zły format — używam domyślnych")
-            return list(default_list)
-        # Odfiltruj puste/nietekstowe wpisy — pusty HRID przepuszczałby
-        # logowanie pustym polem po stronie porównania.
-        return [str(u).strip() for u in users if str(u).strip()]
-
-    def save_operators(self, users: List[str]) -> bool:
-        try:
-            clean = sorted({str(u).strip() for u in users if str(u).strip()})
-            _atomic_write_json(OPERATORS_FILE, {"authorized_users": clean})
-            return True
-        except Exception as e:
-            print(f"[SETTINGS] Błąd zapisu {OPERATORS_FILE}: {e}")
-            return False
 
     # ------------------------------------------------------------------ #
     # KONFIGURACJA                                                        #
