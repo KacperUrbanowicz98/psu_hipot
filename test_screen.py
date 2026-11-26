@@ -33,6 +33,10 @@ Najważniejsze poprawki względem wersji pierwotnej opisane są komentarzami
  13. Licznik na ekranie pokazuje wyniki stanowiska na bieżącej zmianie
      (z dziennika), zgodnie z nagłówkiem "Zmiana ...".
  14. Logowanie HRID usunięte — statystyki są per stanowisko (nazwa komputera).
+ 15. Wyniki i statystyki są trzymane lokalnie w folderze aplikacji:
+     Testy\\testy_NNNN.csv (wspólny plik wyników — sprawdzanie retestu) oraz
+     Statystyki\\RRRR-MM-DD\\Zmiana_X.txt. Na dysk sieciowy trafiają wyłącznie
+     raporty TXT dla IFS.
 """
 import os
 import queue
@@ -45,7 +49,7 @@ from tkinter import messagebox, ttk
 
 from logger import save_report
 from result_validator import INVALID, PASS, RunEvidence, validate
-from shift_stats import get_current_shift, write_shift_report
+from shift_stats import get_current_shift
 from stats_manager import LEGACY_GROUP, TestRecord, station_name, summarize
 
 # Ile kolejnych nieudanych transakcji RS232 uznajemy za zerwaną komunikację
@@ -868,12 +872,12 @@ class TestScreen:
         if not self.stats or self._counter_busy:
             return
         self._counter_busy = True
-        stats, station = self.stats, self.station
+        stats = self.stats
 
         def worker():
             summary, recent = None, []
             try:
-                recs = stats.station_records(station, start, end)
+                recs = stats.shift_records(start, end)
                 summary = summarize(recs)
                 recent = recs[-5:]
             except Exception as e:
@@ -1500,7 +1504,7 @@ class TestScreen:
         outcome = {"result": verdict.result, "verdict": verdict,
                    "device_result": device_result, "data": data,
                    "serial": serial, "model_key": model_key, "is_dup": is_dup,
-                   "log_ok": True, "log_msg": "", "journal": "share"}
+                   "log_ok": True, "log_msg": "", "journal": "ok"}
 
         # Test nieważny — nic nie jest zapisywane ani liczone.
         if verdict.result == INVALID:
@@ -1517,24 +1521,13 @@ class TestScreen:
         if self.stats is not None:
             now = datetime.now()
             rec = TestRecord(
-                timestamp=now, station=self.stats.station,
-                model=model_key,
-                mode=str(p.get("mode", "AC")), serial=serial,
+                timestamp=now, serial=serial, model=model_key,
+                mode=str(p.get("mode", "AC")),
                 result=verdict.result, retest=is_dup,
-                error_code=str(verdict.error_code or ""),
-                vtm_kv=vtm_val, im_ma=im_val,
-                report=os.path.basename(report_path or ""))
+                error_code=str(verdict.error_code or ""))
+            # Testy\testy_NNNN.csv + Statystyki\<data>\Zmiana_X.txt w folderze
+            # aplikacji. Na dysk sieciowy trafia wyłącznie raport TXT dla IFS.
             outcome["journal"] = self.stats.record(rec)
-
-            # Plik zmiany = eksport przeliczany z dziennika (nie licznik
-            # w pamięci, który potrafił nadpisać plik zerami).
-            try:
-                num, name, start, end = get_current_shift(now)
-                summary = self.stats.shift_summary(self.station, start, end)
-                write_shift_report(self.config.LOG_DIR, self.station,
-                                   num, name, start, end, summary)
-            except Exception as e:
-                print(f"[SHIFT] Nie udało się zapisać pliku zmiany: {e}")
         return outcome
 
     def _on_test_finished(self, outcome: dict):
@@ -1593,8 +1586,9 @@ class TestScreen:
                 txt += f" — {verdict.reason}"
         if outcome["is_dup"]:
             txt += "  [RETEST]"
-        if outcome["journal"] == "local":
-            txt += "  ⚠ statystyki zapisane lokalnie (brak dysku sieciowego)"
+        if outcome["journal"] == "pending":
+            txt += ("  ⚠ Plik testów jest zablokowany (otwarty w Excelu?) — wynik "
+                    "w Testy\\zalegle.csv, zostanie przeniesiony po zamknięciu pliku")
         self._cfg(self.status_label, text=txt, fg=color)
 
         self._add_recent_result(serial=outcome["serial"],
@@ -1613,9 +1607,9 @@ class TestScreen:
                 parent=self.parent)
         elif outcome["journal"] == "":
             messagebox.showwarning(
-                "Statystyki",
+                "Plik testów",
                 "Raport został zapisany, ale wyniku nie udało się dopisać do "
-                "statystyk (ani na dysku sieciowym, ani lokalnie).\n\n"
+                "pliku testów w folderze aplikacji (Testy).\n\n"
                 f"{getattr(self.stats, 'last_error', '')}",
                 parent=self.parent)
 
@@ -1738,13 +1732,13 @@ class TestScreen:
         POPRAWKA: wcześniej sprawdzane było tylko 5 ostatnich wyników ekranu
         oraz pliki TXT w folderze IFS z bieżącej zmiany. IFS zabiera raporty
         z tego folderu, więc sztuka testowana wcześniej (poza 5 ostatnimi)
-        nie była rozpoznawana. Teraz źródłem jest dziennik wyników —
-        wszystkie stanowiska, niezależnie od IFS i od zmiany.
+        nie była rozpoznawana. Teraz źródłem jest lokalny dziennik wyników
+        tego stanowiska (Testy\\testy_NNNN.csv), niezależnie od IFS i od zmiany.
         """
         serial = (serial or "").strip().upper()
         since = datetime.now() - timedelta(days=self._lookback_days())
 
-        # 1. Dziennik wyników (wszystkie stanowiska + zaległe wpisy lokalne)
+        # 1. Plik testów (Testy\\testy_NNNN.csv + zalegle.csv)
         if self.stats is not None:
             try:
                 recs = self.stats.find_serial(serial, since)
@@ -1752,7 +1746,7 @@ class TestScreen:
                     last = recs[-1]
                     return {"found": True, "where": "journal", "count": len(recs),
                             "last_time": last.timestamp.strftime("%d.%m.%Y %H:%M"),
-                            "last_result": last.result, "station": last.station}
+                            "last_result": last.result, "station": ""}
             except Exception as e:
                 print(f"[DUP] Błąd odczytu dziennika: {e}")
 

@@ -60,11 +60,6 @@ class HiPotTesterApp:
         self.close_application()
 
     def close_application(self):
-        if self.stats:
-            try:
-                self.stats.flush()
-            except Exception:
-                pass
         try:
             self.root.destroy()
         except Exception:

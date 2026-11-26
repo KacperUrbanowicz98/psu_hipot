@@ -1,34 +1,26 @@
 # shift_stats.py
 """
-Zmiany produkcyjne i pliki raportów zmianowych.
+Zmiany produkcyjne.
 
 Zmiana wyznaczana z godziny:
     I   → 06:00 – 13:59
     II  → 14:00 – 21:59
     III → 22:00 – 05:59 (przez noc)
 
-Pliki raportów zmianowych (jeden na stanowisko i zmianę):
-    <LOG_DIR>\\Shift Reports\\<STANOWISKO>\\shift_<nr>_<RRRR-MM-DD>.txt
-    (data = dzień ROZPOCZĘCIA zmiany)
-
-    Logowanie HRID zostało usunięte — wcześniej pliki były per operator
-    (Shift Reports\\<HRID>\\...). Te stare pliki są tylko odczytywane
-    i pokazywane w statystykach jako "Poprzednia wersja".
+Statystyki zmian liczone są z lokalnego dziennika wyników (stats_manager.py).
 
 Zmiana względem poprzedniej wersji:
-    Licznik zmiany nie jest już utrzymywany w pamięci i "dopisywany" do pliku
-    (base + delta). Poprzednio chwilowy brak dostępu do dysku sieciowego przy
-    wczytywaniu dawał base = 0, a pierwszy kolejny zapis NADPISYWAŁ plik
-    zmiany samą bieżącą sesją — dorobek zmiany znikał. Teraz źródłem prawdy
-    jest dziennik wyników (stats_manager.py), a plik zmiany jest tylko
-    eksportem przeliczanym od zera po każdym teście.
+    Aplikacja NIE zapisuje już plików Shift Reports na dysku sieciowym.
+    Poprzednio licznik zmiany był trzymany w pamięci i "dopisywany" do pliku
+    (base + delta) — chwilowy brak dostępu do dysku sieciowego dawał base = 0,
+    a kolejny zapis NADPISYWAŁ plik zmiany samą bieżącą sesją.
 
-    Pliki zapisane przez nową wersję mają znacznik JOURNAL_MARKER. Pliki bez
-    znacznika pochodzą ze starej wersji.
+    Stare pliki <LOG_DIR>\\Shift Reports\\<HRID>\\shift_<nr>_<data>.txt są
+    tylko odczytywane i pokazywane w statystykach jako "Poprzednia wersja".
+    Pliki ze znacznikiem JOURNAL_MARKER (wersja przejściowa) są pomijane.
 """
 import os
 import re
-import tempfile
 from datetime import date, datetime, timedelta
 from typing import Dict, Optional, Tuple
 
@@ -172,24 +164,7 @@ def parse_shift_file(filepath: str) -> dict:
 
 
 # ---------------------------------------------------------------------- #
-# ŚCIEŻKI                                                                 #
-# ---------------------------------------------------------------------- #
-def safe_name(name: str) -> str:
-    """Nazwa trafia do nazwy katalogu — odetnij znaki niedozwolone w NTFS."""
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or ""))[:64] or "UNKNOWN"
-
-
-def shift_dir(log_dir: str, station: str) -> str:
-    return os.path.join(log_dir, SHIFT_REPORTS_SUBDIR, safe_name(station))
-
-
-def shift_report_path(log_dir: str, station: str, num: int, start: datetime) -> str:
-    return os.path.join(shift_dir(log_dir, station),
-                        f"shift_{num}_{start:%Y-%m-%d}.txt")
-
-
-# ---------------------------------------------------------------------- #
-# DANE ZE STAREJ WERSJI (bez znacznika dziennika)                         #
+# DANE STAREJ WERSJI (tylko odczyt)                                      #
 # ---------------------------------------------------------------------- #
 def legacy_shift_reports_for_day(log_dir: str, day: date) -> Dict[str, dict]:
     """
@@ -224,56 +199,3 @@ def legacy_shift_reports_for_day(log_dir: str, day: date) -> Dict[str, dict]:
             merged["hours"] = hours_text(s, e)
             out[name] = merged
     return out
-
-
-# ---------------------------------------------------------------------- #
-# ZAPIS RAPORTU ZMIANY                                                    #
-# ---------------------------------------------------------------------- #
-def _atomic_write(path: str, text: str):
-    folder = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".shift_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
-        raise
-
-
-def write_shift_report(log_dir: str, station: str, num: int, name: str,
-                       start: datetime, end: datetime, journal_summary: dict) -> str:
-    """
-    Zapisuje plik zmiany stanowiska przeliczony z dziennika.
-    Zwraca ścieżkę. Wyjątek przy błędzie zapisu.
-    """
-    path = shift_report_path(log_dir, station, num, start)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    s = merge_summaries(journal_summary)
-
-    lines = [
-        f"Stanowisko: {station}",
-        f"Zmiana:     {name}  ({hours_text(start, end)})",
-        f"Data:       {start:%Y-%m-%d}",
-        "",
-        f"PASS:       {s['passed']}",
-        f"FAIL:       {s['failed']}",
-        f"RETEST:     {s['retests']}",
-        "",
-        "[MODELE]",
-        f"{'Model':<25} | {'PASS':>5} | {'FAIL':>5} | {'RETEST':>6}",
-        f"{'-' * 25}-+-{'-' * 5}-+-{'-' * 5}-+-{'-' * 6}",
-    ]
-    for mk, c in sorted(s["models"].items()):
-        lines.append(f"{mk:<25} | {c['pass']:>5} | {c['fail']:>5} | {c['retest']:>6}")
-    lines += ["---", "",
-              f"Ostatnia aktu.: {datetime.now():%Y-%m-%d %H:%M:%S}",
-              JOURNAL_MARKER]
-    _atomic_write(path, "\n".join(lines))
-    return path

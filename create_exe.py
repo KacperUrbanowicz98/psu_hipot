@@ -122,9 +122,9 @@ def main():
             print(f"    Uruchamiaj: {os.path.abspath(exe_path)}")
             print(f"    Rozmiar EXE: {size_mb:.1f} MB")
             print("\n[!] WAŻNE: kopiuj cały folder 'Hi-Pot PSU', nie sam .exe!")
-            print("[!] Pliki config.json / models.json oraz")
-            print("    journal_pending.csv (zaległe wpisy statystyk) powstają")
-            print("    OBOK pliku .exe — tam też ich szukaj przy migracji.")
+            print("[!] config.json, models.json oraz foldery 'Testy' (wspólny plik")
+            print("    wyników — wykrywanie retestów) i 'Statystyki' (pliki zmian)")
+            print("    są OBOK pliku .exe — kopiuj je przy aktualizacji/migracji!")
         else:
             print("[+] Build zakończony, szukaj w folderze dist/Hi-Pot PSU/")
     else:
