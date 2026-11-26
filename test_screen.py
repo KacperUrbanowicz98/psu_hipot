@@ -20,6 +20,18 @@ Najważniejsze poprawki względem wersji pierwotnej opisane są komentarzami
   9. Test jest zablokowany, gdy konfiguracja kroku w Chromie się nie powiodła
      (wcześniej był tylko pomarańczowy komunikat, a test i tak ruszał na
      programie zapisanym w urządzeniu).
+ 10. Retest wykrywany z dziennika wyników (stats_manager.py), a nie z plików
+     TXT w folderze IFS (IFS je zabiera) ani tylko z 5 ostatnich wyników.
+     Sprawdzany jest także PIERWSZY SN po wejściu na ekran (wcześniej nie
+     był), a test nie może wystartować, zanim sprawdzenie się nie skończy
+     i operator nie odpowie na pytanie o retest (wcześniej START/klapa
+     w trakcie sprawdzania pomijały komunikat).
+ 11. Odczyt wyniku z Chromy i zapis raportu/dziennika odbywają się w wątku
+     testu — GUI nie zamiera na dysku sieciowym.
+ 12. Błąd komunikacji w trakcie testu wysyła STOP do Chromy (wysokie
+     napięcie nie zostaje włączone).
+ 13. Licznik na ekranie pokazuje wyniki operatora na bieżącej zmianie
+     (z dziennika), zgodnie z nagłówkiem "Zmiana ...".
 """
 import os
 import queue
@@ -27,12 +39,14 @@ import re
 import threading
 import time
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from tkinter import messagebox, ttk
 
 from logger import save_report
 from result_validator import INVALID, PASS, RunEvidence, validate
-from shift_stats import ShiftStats, get_current_shift, parse_shift_file
+from shift_stats import (get_current_shift, legacy_shift_base, merge_summaries,
+                         write_shift_report)
+from stats_manager import TestRecord, summarize
 
 # Ile kolejnych nieudanych transakcji RS232 uznajemy za zerwaną komunikację
 MAX_COMM_ERRORS = 15
@@ -106,10 +120,24 @@ class TestScreen:
 
         self._recent_results = []
         self._history_frame  = None
+        self._history_seeded = False
 
-        self.shift_stats = None
         self._current_sn_is_duplicate = False
         self._dup_banner = None
+
+        # POPRAWKA: blokady startu na czas sprawdzania SN i pytania o retest.
+        # Wcześniej START (albo zamknięcie klapy) w tym czasie uruchamiał test,
+        # a komunikat o reteście był po cichu pomijany.
+        self._sn_check_pending = False
+        self._dup_prompt_open  = False
+        # True od momentu, gdy Chroma zakończyła test, do zapisania wyniku —
+        # otwarcie klapy w tym czasie nie może już "przerwać" testu.
+        self._finalizing = False
+        self._state_lock = threading.Lock()
+
+        self._counter_busy = False
+        self._counter_after_id = None
+        self._legacy_base_cache = {}
 
         self._prev_close_handler = None
 
@@ -155,6 +183,13 @@ class TestScreen:
         self._pump_id = None
         if self._closed:
             return
+        # POPRAWKA: następny obieg planowany PRZED obsługą zadań. Gdy zadanie
+        # otwiera okno modalne (pytanie o retest, błąd zapisu), pompa działa
+        # dalej — stan klapy jest odświeżany także w trakcie pytania.
+        try:
+            self._pump_id = self.parent.after(40, self._pump_ui)
+        except Exception:
+            pass
         while True:
             try:
                 func, args = self._ui_queue.get_nowait()
@@ -165,11 +200,6 @@ class TestScreen:
                     func(*args)
             except Exception as e:
                 print(f"[UI] Błąd callbacku z kolejki: {e}")
-        if not self._closed:
-            try:
-                self._pump_id = self.parent.after(40, self._pump_ui)
-            except Exception:
-                pass
 
     @staticmethod
     def _cfg(widget, **kwargs):
@@ -225,17 +255,7 @@ class TestScreen:
         self.stop_button.config(state="disabled")
 
         self._pump_ui()          # pompa zadań z wątków roboczych
-
-        try:
-            self.shift_stats = ShiftStats(log_dir=self.config.LOG_DIR,
-                                          operator=self.operator)
-            self.shift_stats.on_rebuilt = lambda: self._ui(self.update_counter)
-        except Exception as e:
-            # Niedostępny dysk sieciowy nie może uniemożliwić testowania.
-            self.shift_stats = None
-            print(f"[SHIFT] Nie udało się uruchomić licznika zmiany: {e}")
-
-        self.update_counter()
+        self._periodic_counter()
 
         # POPRAWKA: łączenie z Chromą i Arduino w wątku tła. Poprzednio
         # connect() + configure_test() + interlock.connect() wykonywały się
@@ -243,6 +263,10 @@ class TestScreen:
         # na ekran testu i wyglądało jak zawieszona aplikacja.
         self.status_label.config(text="⏳ Łączenie z urządzeniami...", fg="#FF9800")
         threading.Thread(target=self._connect_hardware_worker, daemon=True).start()
+
+        # POPRAWKA: pierwszy SN (zeskanowany w menu) nigdy nie był sprawdzany
+        # pod kątem retestu — sprawdzane były dopiero kolejne z okna "Następny SN".
+        self._begin_serial_check(self.serial_number)
 
     # ------------------------------------------------------------------ #
     # HEADER / FOOTER                                                      #
@@ -321,11 +345,12 @@ class TestScreen:
             except Exception:
                 pass
             self._pump_id = None
-        if self.shift_stats:
+        if self._counter_after_id is not None:
             try:
-                self.shift_stats.stop()
+                self.parent.after_cancel(self._counter_after_id)
             except Exception:
                 pass
+            self._counter_after_id = None
         if self.interlock:
             try:
                 self.interlock.disconnect()
@@ -509,6 +534,13 @@ class TestScreen:
                         "ramp_time":          p["ramp_time"],
                         "fall_time":          p["fall_time"],
                     })
+                # clear_steps() mogło się nie udać — wtedy Chroma wykonałaby
+                # stare kroki 2, 3... po naszym kroku 1.
+                n_steps = device.step_count()
+                if cfg_ok and n_steps is not None and n_steps > 1:
+                    print(f"[HIPOT] W urządzeniu zostało {n_steps} kroków "
+                          f"zamiast 1 — konfiguracja odrzucona")
+                    cfg_ok = False
         except Exception as exc:
             print(f"[HIPOT] Wyjątek przy łączeniu: {exc}")
             ok = False
@@ -541,6 +573,7 @@ class TestScreen:
                       text=f"✗ Błąd połączenia z Hi-Pot ({self.config.DEFAULT_COM_PORT})",
                       fg=self.config.COLOR_ERROR)
 
+        self._refresh_start_button()
         # Interlock dopiero po urządzeniu — jego connect() też trwa ~1,5 s.
         threading.Thread(target=self._connect_interlock_worker, daemon=True).start()
 
@@ -577,22 +610,36 @@ class TestScreen:
             monitor.disconnect()
             return
 
+        # POPRAWKA (bezpieczeństwo): przy włączonym interlocku nieudane
+        # połączenie z Arduino przełączało stanowisko w "tryb ręczny" — test
+        # startował przyciskiem bez żadnej kontroli klapy. Teraz monitor
+        # działa dalej i sam ponawia połączenie; do czasu odczytu stanu
+        # klapy start jest zablokowany. Pracę bez Arduino umożliwia tylko
+        # świadome wyłączenie interlocka w panelu administratora.
+        self.interlock = monitor
+        monitor.set_on_change(self._on_interlock_change)
+        monitor.start_monitoring()
         if connected:
-            self.interlock = monitor
-            monitor.set_on_change(self._on_interlock_change)
-            monitor.start_monitoring()
             self._ui(self._interlock_waiting)
         else:
-            self._ui(self._interlock_manual_mode,
-                     f"✗ Błąd połączenia z Arduino ({port}) — tryb ręczny", True)
+            self._ui(self._interlock_not_connected, port)
+
+    def _interlock_not_connected(self, port):
+        if self._prev_interlock_closed is not None:
+            return          # w międzyczasie przyszedł już stan klapy
+        self._cfg(self.interlock_label,
+                  text=f"✗ Brak połączenia z Arduino ({port}) — ponawiam co 2 s. "
+                       f"Test ZABLOKOWANY do czasu odczytu klapy.",
+                  fg=self.config.COLOR_ERROR, bg="#ffebee")
+        self._cfg(self.interlock_frame, bg="#ffebee")
+        self._refresh_start_button()
 
     def _interlock_manual_mode(self, text: str, is_error: bool = False):
         bg = "#ffebee" if is_error else "#fff8e1"
         fg = self.config.COLOR_ERROR if is_error else "#FF9800"
         self._cfg(self.interlock_label, text=text, fg=fg, bg=bg)
         self._cfg(self.interlock_frame, bg=bg)
-        if not self.test_running:
-            self._cfg(self.start_button, state="normal")
+        self._refresh_start_button()
 
     def _interlock_waiting(self):
         self._cfg(self.interlock_label,
@@ -607,17 +654,18 @@ class TestScreen:
         if closed is None:
             # Utrata łączności z Arduino — interlock nie chroni,
             # więc automatyczny start zostaje wyłączony.
+            # (komunikat mówił "start ręczny", a start i tak był — słusznie —
+            # blokowany przy nieznanym stanie klapy)
             self._cfg(self.interlock_label,
                       text="⚠ Utracono połączenie z Arduino — próba wznowienia, "
-                           "start ręczny",
+                           "test zablokowany",
                       fg="#FF9800", bg="#fff8e1")
             self._cfg(self.interlock_frame, bg="#fff8e1")
             self._pending_start = False
             if self.test_running:
                 self._abort_test("Utrata interlocka w trakcie testu")
-            else:
-                self._cfg(self.start_button, state="normal")
             self._prev_interlock_closed = None
+            self._refresh_start_button()
             return
 
         if closed:
@@ -634,15 +682,17 @@ class TestScreen:
                     self._maybe_start_test()
             elif self._pending_start and not self.test_running:
                 self._maybe_start_test()
-            elif not self.test_running:
-                self._cfg(self.start_button, state="normal")
+            else:
+                # POPRAWKA: odświeżenie co 1 s włączało START także po
+                # zapisanym wyniku i w trakcie sprawdzania SN.
+                self._refresh_start_button()
         else:
             self._cfg(self.interlock_label,
                       text="🔓 Klapa OTWARTA — wyjmij urządzenie i zamknij klapę",
                       fg=self.config.COLOR_ERROR, bg="#ffebee")
             self._cfg(self.interlock_frame, bg="#ffebee")
 
-            if self.test_running:
+            if self.test_running and not self._finalizing:
                 # POPRAWKA: przerwanie testu nie zapisuje już wyniku FAIL.
                 # Zrezygnowano też z modalnego okna messagebox w callbacku
                 # interlocka — blokowało pętlę Tk, przez co ekran "zamierał"
@@ -802,46 +852,88 @@ class TestScreen:
 
     def update_counter(self):
         """
-        POPRAWKA: liczenie z plików TXT zeszło do wątku tła.
-        Poprzednio każde odświeżenie licznika przeglądało cały katalog logów
-        (na udziale sieciowym: tysiące plików) w wątku GUI — po każdym teście
-        aplikacja "przymarzała" na sekundy.
+        Licznik operatora na bieżącej zmianie — liczony w tle z dziennika.
+
+        POPRAWKA: wcześniej obok nagłówka "Zmiana II" wyświetlane były liczby
+        DZIENNE ze wszystkich stanowisk, liczone z plików TXT w folderze IFS
+        (malały, gdy IFS zabierał raporty). Plik zmiany był liczony osobno
+        i potrafił zostać nadpisany zerami.
         """
-        if self.lbl_total is None:
+        if self.lbl_total is None or self._closed:
             return
 
-        if self.shift_stats:
-            s = self.shift_stats.get_snapshot()
-            self._cfg(self.lbl_shift_name, text=f"Zmiana {s['shift_name']}")
-            if s["shift_start"] and s["shift_end"]:
-                self._cfg(self.lbl_shift_hours,
-                          text=f"{s['shift_start'].strftime('%H:%M')}–"
-                               f"{s['shift_end'].strftime('%H:%M')}")
+        num, name, start, end = get_current_shift()
+        self._cfg(self.lbl_shift_name, text=f"Zmiana {name}")
+        self._cfg(self.lbl_shift_hours, text=f"{start:%H:%M}–{end:%H:%M}")
 
-        if self.stats:
-            self.stats.count_today_async(
-                lambda snap: self._ui(self._apply_counter, snap))
-
-    def _apply_counter(self, snap: dict):
-        if not snap:
+        if not self.stats or self._counter_busy:
             return
-        self._cfg(self.lbl_total, text=str(snap.get("total", 0)))
-        self._cfg(self.lbl_pass,  text=str(snap.get("passed", 0)))
-        self._cfg(self.lbl_fail,  text=str(snap.get("failed", 0)))
-        # POPRAWKA: obok stoi już etykieta "RETEST:" — poprzednio wychodziło
-        # "RETEST: RETEST 3".
-        self._cfg(self.lbl_retests, text=str(snap.get("duplicates", 0)))
+        self._counter_busy = True
+        stats, operator, log_dir = self.stats, self.operator, self.config.LOG_DIR
+
+        def worker():
+            summary, recent = None, []
+            try:
+                recs = stats.shift_records(operator, start, end)
+                summary = merge_summaries(summarize(recs),
+                                          self._legacy_base(log_dir, num, start))
+                recent = recs[-5:]
+            except Exception as e:
+                print(f"[STATS] Błąd liczenia zmiany: {e}")
+            finally:
+                self._counter_busy = False
+            if summary is not None:
+                self._ui(self._apply_counter, summary, recent)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _legacy_base(self, log_dir, num, start) -> dict:
+        """Liczby zmiany zapisane przez starą wersję (dzień wdrożenia) — raz na zmianę."""
+        key = (log_dir, self.operator, num, start)
+        if key not in self._legacy_base_cache:
+            try:
+                self._legacy_base_cache[key] = legacy_shift_base(
+                    log_dir, self.operator, num, start)
+            except Exception:
+                return {}
+        return self._legacy_base_cache[key]
+
+    def _periodic_counter(self):
+        """Odświeżenie co 60 s — przełom zmiany i wyniki z innych stanowisk."""
+        self._counter_after_id = None
+        if self._closed:
+            return
+        self.update_counter()
+        try:
+            self._counter_after_id = self.parent.after(60000, self._periodic_counter)
+        except Exception:
+            pass
+
+    def _apply_counter(self, summary: dict, recent=None):
+        if not summary:
+            return
+        self._cfg(self.lbl_total, text=str(summary.get("total", 0)))
+        self._cfg(self.lbl_pass,  text=str(summary.get("passed", 0)))
+        self._cfg(self.lbl_fail,  text=str(summary.get("failed", 0)))
+        self._cfg(self.lbl_retests, text=str(summary.get("retests", 0)))
+
+        # Po wejściu na ekran historia była pusta, choć operator testował
+        # wcześniej na tej zmianie — uzupełnij ją raz z dziennika.
+        if not self._history_seeded:
+            self._history_seeded = True
+            if recent and not self._recent_results:
+                self._recent_results = [{
+                    "time": r.timestamp.strftime("%H:%M:%S"),
+                    "serial": r.serial, "model": r.model,
+                    "result": r.result, "duplicate": r.retest,
+                } for r in recent]
+                self._refresh_history_panel()
 
     # ------------------------------------------------------------------ #
     # STATYSTYKI DZIENNE                                                   #
     # ------------------------------------------------------------------ #
     def _show_daily_stats(self):
-        import json as _json
-        from datetime import timedelta as td
-
-        log_dir   = getattr(self.config, "LOG_DIR", "logs")
-        stats_dir = os.path.join(log_dir, "Daily PSU Hi-Pot stats")
-        shift_dir = os.path.join(log_dir, "Shift Reports")
+        td = timedelta
 
         win = tk.Toplevel(self.parent)
         win.title("Statystyki")
@@ -902,25 +994,21 @@ class TestScreen:
         state = {"day": date.today(), "busy": False}
         scroll_shifts = make_scroll(tab_shifts)
 
+        stats = self.stats
+
         def collect_shifts(day):
-            """Czyta pliki zmian — wołane z wątku tła (dysk sieciowy)."""
-            out = []
+            """
+            Dziennik wyników + pliki zmian starej wersji — wołane z wątku tła.
+            POPRAWKA: wcześniej czytane były wyłącznie pliki Shift Reports,
+            które potrafiły zostać nadpisane zerami po chwilowym braku sieci.
+            """
+            if stats is None:
+                return []
             try:
-                if not os.path.isdir(shift_dir):
-                    return out
-                for hrid in sorted(os.listdir(shift_dir)):
-                    hrid_path = os.path.join(shift_dir, hrid)
-                    if not os.path.isdir(hrid_path):
-                        continue
-                    files = [os.path.join(hrid_path, f)
-                             for f in sorted(os.listdir(hrid_path))
-                             if f.endswith(".txt") and day.strftime("%Y-%m-%d") in f]
-                    rows = [d for d in (parse_shift_file(f) for f in files) if d]
-                    if rows:
-                        out.append((hrid, rows))
+                return stats.shift_report_for_day(day)
             except Exception as e:
                 print(f"[STATS] Błąd czytania zmian: {e}")
-            return out
+                return []
 
         def render_shifts(day, data):
             if not win.winfo_exists():
@@ -992,14 +1080,19 @@ class TestScreen:
             tk.Label(scroll_shifts, text="Wczytywanie...", bg=self.config.COLOR_BG,
                      fg="#888", font=("Arial", 11)).pack(pady=30)
 
+            # POPRAWKA: wątek nie woła już win.after() (dotykanie Tk spoza
+            # wątku GUI) — wynik idzie przez kolejkę ekranu testu.
+            def show_if_open(d, data):
+                try:
+                    if win.winfo_exists():
+                        render_shifts(d, data)
+                except Exception:
+                    pass
+
             def worker():
                 data = collect_shifts(day)
                 state["busy"] = False
-                try:
-                    if win.winfo_exists():
-                        win.after(0, lambda: render_shifts(day, data))
-                except Exception:
-                    pass
+                self._ui(show_if_open, day, data)
             threading.Thread(target=worker, daemon=True).start()
 
         def change_shift_day(delta):
@@ -1027,26 +1120,13 @@ class TestScreen:
         scroll_daily = make_scroll(tab_daily)
 
         def load_daily(day):
-            path = os.path.join(stats_dir, f"stats_{day.strftime('%Y-%m-%d')}.json")
+            """Dziennik wyników (+ JSON starej wersji dla dnia wdrożenia)."""
+            if stats is None:
+                return {}
             try:
-                if not os.path.exists(path):
-                    return {}
-                with open(path, "r", encoding="utf-8") as f:
-                    raw = _json.load(f)
-                result = {}
-                for op, rows in raw.items():
-                    if not isinstance(rows, dict):
-                        continue
-                    result[op] = [{"model": e.get("model", "?"),
-                                   "mode": e.get("mode", "AC"),
-                                   "pass": e.get("pass", 0),
-                                   "fail": e.get("fail", 0),
-                                   "retest": e.get("retest", 0),
-                                   "total": e.get("pass", 0) + e.get("fail", 0)}
-                                  for e in rows.values() if isinstance(e, dict)]
-                return result
+                return stats.daily_report(day)
             except Exception as e:
-                print(f"[STATS] Błąd odczytu {path}: {e}")
+                print(f"[STATS] Błąd odczytu statystyk dziennych: {e}")
                 return {}
 
         def render_daily(day, data):
@@ -1120,14 +1200,17 @@ class TestScreen:
             tk.Label(scroll_daily, text="Wczytywanie...", bg=self.config.COLOR_BG,
                      fg="#888", font=("Arial", 11)).pack(pady=30)
 
+            def show_if_open(d, data):
+                try:
+                    if win.winfo_exists():
+                        render_daily(d, data)
+                except Exception:
+                    pass
+
             def worker():
                 data = load_daily(day)
                 state2["busy"] = False
-                try:
-                    if win.winfo_exists():
-                        win.after(0, lambda: render_daily(day, data))
-                except Exception:
-                    pass
+                self._ui(show_if_open, day, data)
             threading.Thread(target=worker, daemon=True).start()
 
         def change_daily(delta):
@@ -1147,6 +1230,29 @@ class TestScreen:
     # ------------------------------------------------------------------ #
     # LOGIKA TESTU                                                         #
     # ------------------------------------------------------------------ #
+    def _can_start_now(self) -> bool:
+        """Czy START może być aktywny (bez efektów ubocznych)."""
+        if (self._closed or self.test_running or self._finalizing
+                or self._serial_consumed or self._sn_check_pending
+                or self._dup_prompt_open or not self._device_configured):
+            return False
+        if not (self.device and self.device.is_open):
+            return False
+        if self._interlock_active():
+            return self.interlock.is_closed is True
+        return True
+
+    def _refresh_start_button(self):
+        self._cfg(self.start_button,
+                  state="normal" if self._can_start_now() else "disabled")
+
+    def _update_sn_label(self):
+        if self._current_sn_is_duplicate:
+            self._cfg(self.sn_display_label,
+                      text=f"{self.serial_number}   ↻ RETEST", fg="#E65100")
+        else:
+            self._cfg(self.sn_display_label, text=self.serial_number, fg="#333333")
+
     def _maybe_start_test(self):
         """
         Jedyne wejście do uruchomienia testu.
@@ -1156,7 +1262,7 @@ class TestScreen:
         czasie otworzyć klapę, urządzenie podawało 3–4 kV przy otwartej
         osłonie.
         """
-        if self._closed or self.test_running:
+        if self._closed or self.test_running or self._finalizing:
             return
 
         if not (self.device and self.device.is_open):
@@ -1183,6 +1289,19 @@ class TestScreen:
             self._pending_start = False
             return
 
+        # POPRAWKA: test czeka na wynik sprawdzenia SN i odpowiedź operatora.
+        # Wcześniej START / zamknięcie klapy w tym czasie uruchamiało test,
+        # a pytanie o retest było potem pomijane (test już trwał).
+        if self._sn_check_pending or self._dup_prompt_open:
+            self._pending_start = True
+            if self._sn_check_pending:
+                self._cfg(self.status_label,
+                          text="⏳ Sprawdzanie, czy SN był już testowany... "
+                               "test ruszy po weryfikacji",
+                          fg="#FF9800")
+            self._cfg(self.start_button, state="disabled")
+            return
+
         if self._interlock_active():
             state = self.interlock.is_closed
             if state is not True:
@@ -1205,8 +1324,10 @@ class TestScreen:
         self._test_completed_called = False
         self._abort_requested = False
         self._abort_reason = ""
+        self._finalizing = False
         self.test_running = True
         self.start_time = time.time()
+        self.elapsed_time = 0.0
 
         # Dowody wykonania i "ostatnie poprawne" pomiary liczone od zera dla
         # KAŻDEGO cyklu — inaczej powtórny test tej samej sztuki dziedziczył
@@ -1217,24 +1338,27 @@ class TestScreen:
         self.current_voltage = 0.0
         self.current_current = 0.0
 
-        self._cfg(self.sn_display_label, text=self.serial_number)
+        self._update_sn_label()
         self._cfg(self.start_button, state="disabled")
         self._cfg(self.stop_button, state="normal")
         self._cfg(self.back_button, state="disabled")
         self._cfg(self.next_sn_button, state="disabled")
-        self._cfg(self.status_label, text="🔄 Test w toku...", fg="#FF9800")
+        self._cfg(self.status_label,
+                  text="🔄 Test w toku..." + ("  (RETEST)" if self._current_sn_is_duplicate else ""),
+                  fg="#FF9800")
 
         self.test_thread = threading.Thread(target=self.run_test_background,
                                             daemon=True)
         self.test_thread.start()
 
     def run_test_background(self):
+        device = self.device
         try:
-            ok, msg = self.device.start_test()
+            ok, msg = device.start_test()
             if not ok:
                 # POPRAWKA: wynik start_test() był wcześniej ignorowany —
                 # odrzucona komenda kończyła się wiszącym "Test w toku".
-                self.test_running = False
+                self._stop_device_worker(device)
                 self._ui(self.test_error, msg or "Urządzenie odrzuciło START")
                 return
 
@@ -1254,13 +1378,15 @@ class TestScreen:
 
             timed_out = False
             while self.test_running and not self._abort_requested:
-                status = self.device.get_status()
+                status = device.get_status()
                 elapsed = time.time() - self.start_time
-                if self.device.status_is_running(status):
+                if device.status_is_running(status):
                     evidence.saw_running = True
 
-                if self.device.comm_errors >= MAX_COMM_ERRORS:
-                    self.test_running = False
+                if device.comm_errors >= MAX_COMM_ERRORS:
+                    # POPRAWKA: wcześniej przy zerwanej komunikacji nie było
+                    # próby wyłączenia wysokiego napięcia.
+                    self._stop_device_worker(device)
                     self._ui(self.test_error,
                              "Utracono komunikację z Hi-Pot (RS232) w trakcie testu")
                     return
@@ -1268,10 +1394,10 @@ class TestScreen:
                 # POPRAWKA: było `status == "STOPPED"`, a Chroma zwraca "STOP"
                 # — warunek nigdy się nie spełniał i każdy test kończył się
                 # dopiero limitem czasu.
-                if elapsed >= min_run_time and self.device.status_is_finished(status):
+                if elapsed >= min_run_time and device.status_is_finished(status):
                     break
 
-                measurements = self.device.read_measurements()
+                measurements = device.read_measurements()
                 if measurements:
                     v = measurements["output_voltage"]                 # [V]
                     i = measurements["measure_current"] * 1000.0       # [A] → [mA]
@@ -1293,13 +1419,18 @@ class TestScreen:
 
                 time.sleep(0.1)
 
-            if self._abort_requested or not self.test_running:
-                return
-
             if timed_out:
                 print("[TEST] Przekroczono limit czasu — pobieram wynik mimo to")
 
-            self._ui(self.test_completed)
+            # Od tej chwili test jest zakończony po stronie urządzenia —
+            # otwarcie klapy nie może już zamienić go w "przerwany".
+            with self._state_lock:
+                if self._abort_requested or not self.test_running:
+                    return
+                self._finalizing = True
+
+            outcome = self._finalize_result(device)
+            self._ui(self._on_test_finished, outcome)
 
         except Exception as exc:
             # POPRAWKA: w oryginale było `lambda: self.test_error(str(e))`.
@@ -1307,7 +1438,8 @@ class TestScreen:
             # callback wywalał się na NameError, komunikat nigdy nie docierał
             # do operatora, a ekran zostawał na "Test w toku..." bez końca.
             message = str(exc)
-            self.test_running = False
+            print(f"[TEST] Wyjątek w wątku testu: {message}")
+            self._stop_device_worker(device)
             self._ui(self.test_error, message)
 
     def _schedule_display_update(self):
@@ -1337,18 +1469,27 @@ class TestScreen:
     # ------------------------------------------------------------------ #
     # ZAKOŃCZENIE TESTU                                                    #
     # ------------------------------------------------------------------ #
-    def test_completed(self):
-        if self._test_completed_called or self._abort_requested:
-            return
-        self._test_completed_called = True
-        self.test_running = False
+    def _finalize_result(self, device) -> dict:
+        """
+        Wątek testu: odczyt wyniku, ocena, zapis raportu i dziennika.
+        POPRAWKA: wcześniej to wszystko działo się w wątku GUI — 4 zapytania
+        RS232 (do 8 s przy zerwanym kablu) i zapis na dysk sieciowy
+        zamrażały okno.
+        """
+        if not (device and device.is_open):
+            return {"error": "Utracono połączenie z urządzeniem przed odczytem wyniku"}
 
-        if not (self.device and self.device.is_open):
-            self.test_error("Utracono połączenie z urządzeniem przed odczytem wyniku")
-            return
+        device_result, data = device.get_test_result()
+        # Reset stanu Chromy po teście (HV wyłączone, gotowa na kolejny START).
+        try:
+            device.stop_test()
+        except Exception:
+            pass
 
-        device_result, data = self.device.get_test_result()
         p = self.model_info["test_params"]
+        model_key = self.model_info["model_key"]
+        serial = self.serial_number
+        is_dup = bool(self._current_sn_is_duplicate)
 
         # POPRAWKA: PASS z Chromy nie jest już przyjmowany bezwarunkowo.
         # W logach były raporty PASS z Vtm 0.000 kV / Im 0.000 mA — test bez
@@ -1356,14 +1497,66 @@ class TestScreen:
         # zwraca ostatni zapamiętany wynik). Ocena w result_validator.py.
         ev = self._run_evidence
         verdict = validate(device_result, data, p, ev)
-        result = verdict.result
-        self.test_result = result
-        print(f"[TEST] Chroma={device_result} → aplikacja={result} "
-              f"(running={ev.saw_running}, peakV={ev.peak_voltage:.0f}, "
-              f"peakI={ev.peak_current_ma:.3f} mA, V={verdict.voltage_v:.0f}, "
-              f"I={verdict.current_ma:.3f} mA) {verdict.reason}")
+        print(f"[TEST] SN={serial} Chroma={device_result} → aplikacja={verdict.result} "
+              f"retest={is_dup} (running={ev.saw_running}, "
+              f"peakV={ev.peak_voltage:.0f}, peakI={ev.peak_current_ma:.3f} mA, "
+              f"V={verdict.voltage_v:.0f}, I={verdict.current_ma:.3f} mA) "
+              f"{verdict.reason}")
 
-        self._cfg(self.start_button, state="disabled")
+        outcome = {"result": verdict.result, "verdict": verdict,
+                   "device_result": device_result, "data": data,
+                   "serial": serial, "model_key": model_key, "is_dup": is_dup,
+                   "log_ok": True, "log_msg": "", "journal": "share"}
+
+        # Test nieważny — nic nie jest zapisywane ani liczone.
+        if verdict.result == INVALID:
+            return outcome
+
+        # Prąd z get_test_result() jest już w mA; raport dostaje wartości,
+        # na podstawie których zapadła ocena.
+        vtm_val = verdict.voltage_v / 1000.0       # [kV]
+        im_val = verdict.current_ma                # [mA]
+        log_ok, log_msg, report_path = self._write_report(
+            p, verdict.result, verdict.error_code, vtm_val, im_val)
+        outcome["log_ok"], outcome["log_msg"] = log_ok, log_msg
+
+        if self.stats is not None:
+            now = datetime.now()
+            rec = TestRecord(
+                timestamp=now, station=self.stats.station,
+                operator=str(self.operator), model=model_key,
+                mode=str(p.get("mode", "AC")), serial=serial,
+                result=verdict.result, retest=is_dup,
+                error_code=str(verdict.error_code or ""),
+                vtm_kv=vtm_val, im_ma=im_val,
+                report=os.path.basename(report_path or ""))
+            outcome["journal"] = self.stats.record(rec)
+
+            # Plik zmiany = eksport przeliczany z dziennika (nie licznik
+            # w pamięci, który potrafił nadpisać plik zerami).
+            try:
+                num, name, start, end = get_current_shift(now)
+                summary = self.stats.shift_summary(self.operator, start, end)
+                write_shift_report(self.config.LOG_DIR, self.operator,
+                                   num, name, start, end, summary)
+            except Exception as e:
+                print(f"[SHIFT] Nie udało się zapisać pliku zmiany: {e}")
+        return outcome
+
+    def _on_test_finished(self, outcome: dict):
+        self._finalizing = False
+        self.test_running = False
+        if self._closed:
+            return
+        if "error" in outcome:
+            self.test_error(outcome["error"])
+            return
+
+        result = outcome["result"]
+        verdict = outcome["verdict"]
+        device_result = outcome["device_result"]
+        data = outcome["data"]
+
         self._cfg(self.stop_button, state="disabled")
         self._cfg(self.back_button, state="normal")
         self._cfg(self.next_sn_button, state="normal")
@@ -1373,89 +1566,77 @@ class TestScreen:
         # Celowo NIE FAIL: usterka łącza RS232 nie może wyglądać w IFS
         # jak wadliwy zasilacz.
         if result == INVALID:
+            self.test_result = "NIEWAŻNY"
             self._cfg(self.status_label,
-                      text="✗ TEST NIEWAŻNY — powtórz test (nie zapisano)",
+                      text="✗ TEST NIEWAŻNY (nie zapisano) — sprawdź podłączenie, "
+                           "otwórz i zamknij klapę lub naciśnij START, aby powtórzyć",
                       fg=self.config.COLOR_ERROR)
+            self._refresh_start_button()
+            # POPRAWKA: wcześniej po teście nieważnym otwierało się okno
+            # "Następny SN" — trzeba było ponownie skanować ten sam SN.
             messagebox.showerror(
                 "Test nieważny",
                 f"{verdict.reason}\n\n"
                 "Sztuka NIE została zapisana — sprawdź podłączenie zasilacza "
-                "i powtórz test.\n\n"
+                "i powtórz test (ten sam SN).\n\n"
                 "Jeśli problem się powtarza, sprawdź kabel RS232, port COM "
                 "oraz czy Chroma jest w trybie zdalnym.",
                 parent=self.parent)
-            self.parent.after(300, lambda: self.show_result_and_next_serial(
-                "NIEWAŻNY", data))
             return
 
+        self.test_result = result
+        self._serial_consumed = True
+        self._cfg(self.start_button, state="disabled")
+
         if result == PASS:
-            self._cfg(self.status_label, text="✓ TEST ZALICZONY (PASS)",
-                      fg=self.config.COLOR_ACCENT)
+            txt = "✓ TEST ZALICZONY (PASS)"
+            color = self.config.COLOR_ACCENT
         else:
             txt = "✗ TEST NIEZALICZONY (FAIL)"
+            color = self.config.COLOR_ERROR
             if device_result == PASS:
                 # Chroma dała PASS, aplikacja go odrzuciła — pokaż dlaczego.
                 txt += f" — {verdict.reason}"
-            self._cfg(self.status_label, text=txt, fg=self.config.COLOR_ERROR)
+        if outcome["is_dup"]:
+            txt += "  [RETEST]"
+        if outcome["journal"] == "local":
+            txt += "  ⚠ statystyki zapisane lokalnie (brak dysku sieciowego)"
+        self._cfg(self.status_label, text=txt, fg=color)
 
-        error_code = verdict.error_code
-        is_dup = bool(self._current_sn_is_duplicate)
-        self._serial_consumed = True
-
-        # ── Wartości do raportu ──────────────────────────────────────────
-        # Prąd z hipot_device.get_test_result() jest już w mA. Raport dostaje
-        # wartości, na podstawie których zapadła ocena — bez podstawiania
-        # pomiarów z poprzednich prób (wcześniej Im = 0 z pustego testu było
-        # zastępowane "ostatnim poprawnym" prądem).
-        vtm_val = verdict.voltage_v / 1000.0       # [kV]
-        im_val  = verdict.current_ma               # [mA]
-
-        log_ok, log_msg = self._write_report(p, result, error_code, vtm_val, im_val)
-
-        # ── Liczniki zmiany ──────────────────────────────────────────────
-        if self.shift_stats:
-            try:
-                self.shift_stats.add_result(
-                    result, is_duplicate=is_dup,
-                    model_key=self.model_info["model_key"])
-            except Exception as e:
-                print(f"[SHIFT] Błąd zapisu: {e}")
-
-        # ── Statystyki dzienne ───────────────────────────────────────────
-        if self.stats:
-            try:
-                self.stats.add_result(
-                    operator=self.operator,
-                    model_key=self.model_info["model_key"],
-                    mode=p.get("mode", "AC"),
-                    result=result,
-                    is_retest=is_dup)
-            except Exception as e:
-                print(f"[STATS] Błąd zapisu: {e}")
-
-        self._add_recent_result(serial=self.serial_number,
-                                model_key=self.model_info["model_key"],
-                                result=result,
-                                duplicate=is_dup)
+        self._add_recent_result(serial=outcome["serial"],
+                                model_key=outcome["model_key"],
+                                result=result, duplicate=outcome["is_dup"])
         self.update_counter()
 
-        if not log_ok:
+        if not outcome["log_ok"]:
             messagebox.showerror(
                 "Błąd zapisu raportu",
                 "Nie udało się zapisać raportu w docelowej lokalizacji:\n"
                 f"{self.config.LOG_DIR}\n\n"
-                f"Szczegóły: {log_msg}\n\n"
+                f"Szczegóły: {outcome['log_msg']}\n\n"
                 "Sprawdź dostęp do dysku sieciowego — bez raportu system IFS "
                 "nie odbierze wyniku tej sztuki.",
+                parent=self.parent)
+        elif outcome["journal"] == "":
+            messagebox.showwarning(
+                "Statystyki",
+                "Raport został zapisany, ale wyniku nie udało się dopisać do "
+                "statystyk (ani na dysku sieciowym, ani lokalnie).\n\n"
+                f"{getattr(self.stats, 'last_error', '')}",
                 parent=self.parent)
 
         self.parent.after(1500,
                           lambda: self.show_result_and_next_serial(result, data))
 
+    # Zgodność ze starszymi wywołaniami (np. screenshot_helper).
+    def test_completed(self):
+        pass
+
     def _write_report(self, p, result, error_code, vtm_val, im_val):
         """
         Zapisuje raport. Przy niepowodzeniu próbuje kopii awaryjnej obok
-        aplikacji, żeby wynik nie przepadł, i zwraca (False, komunikat).
+        aplikacji, żeby wynik nie przepadł.
+        Zwraca (ok, komunikat, ścieżka_pliku).
         """
         kwargs = dict(
             operator=self.operator,
@@ -1470,29 +1651,30 @@ class TestScreen:
             error_code=error_code,
         )
         try:
-            save_report(log_dir=self.config.LOG_DIR, **kwargs)
-            return True, ""
+            path = save_report(log_dir=self.config.LOG_DIR, **kwargs)
+            return True, "", path
         except Exception as e:
             print(f"[LOG] Błąd zapisu raportu: {e}")
             try:
                 from app_paths import data_path
                 fallback = data_path("logs_awaryjne")
-                save_report(log_dir=fallback, **kwargs)
+                path = save_report(log_dir=fallback, **kwargs)
                 print(f"[LOG] Zapisano kopię awaryjną w {fallback}")
-                return False, f"{e}\n\nKopia awaryjna: {fallback}"
+                return False, f"{e}\n\nKopia awaryjna: {fallback}", path
             except Exception as e2:
                 print(f"[LOG] Kopia awaryjna również nieudana: {e2}")
-                return False, f"{e} / kopia awaryjna: {e2}"
+                return False, f"{e} / kopia awaryjna: {e2}", ""
 
     def test_error(self, error_message):
         self.test_running = False
-        self._cfg(self.start_button, state="normal")
+        self._finalizing = False
         self._cfg(self.stop_button, state="disabled")
         self._cfg(self.back_button, state="normal")
         self._cfg(self.next_sn_button, state="normal")
         self._cfg(self.status_label,
                   text=f"✗ Błąd testu: {error_message}",
                   fg=self.config.COLOR_ERROR)
+        self._refresh_start_button()
 
     # ------------------------------------------------------------------ #
     # PRZERWANIE TESTU                                                     #
@@ -1507,10 +1689,14 @@ class TestScreen:
         z pętli wątku i wywołanie test_completed() — przerwany test zapisywał
         się jako FAIL w raporcie IFS i w statystykach zmiany.
         """
-        was_running = self.test_running
-        self._abort_requested = True
-        self._abort_reason = reason
-        self.test_running = False
+        with self._state_lock:
+            if self._finalizing:
+                # Chroma już zakończyła test — wynik jest właśnie zapisywany.
+                return
+            was_running = self.test_running
+            self._abort_requested = True
+            self._abort_reason = reason
+            self.test_running = False
 
         device = self.device
         if device is not None:
@@ -1530,32 +1716,68 @@ class TestScreen:
     @staticmethod
     def _stop_device_worker(device):
         try:
-            device.stop_test()
+            if device is not None:
+                device.stop_test()
         except Exception as e:
             print(f"[HIPOT] Nie udało się zatrzymać testu: {e}")
 
     # ------------------------------------------------------------------ #
-    # DUPLIKAT SN                                                          #
+    # RETEST (SN JUŻ TESTOWANY)                                            #
     # ------------------------------------------------------------------ #
+    def _lookback_days(self) -> int:
+        try:
+            return max(1, int(getattr(self.config, "DUPLICATE_LOOKBACK_DAYS", 7)))
+        except (TypeError, ValueError):
+            return 7
+
+    def _begin_serial_check(self, serial: str):
+        """Start sprawdzenia SN w tle; do jego końca test nie wystartuje."""
+        self._sn_check_pending = True
+        self._current_sn_is_duplicate = False
+        self._cfg(self.start_button, state="disabled")
+        threading.Thread(target=self._check_duplicate_async,
+                         args=(serial,), daemon=True).start()
+
     def check_serial_duplicate(self, serial: str) -> dict:
-        empty = {"found": False, "where": None, "last_time": None, "last_result": None}
+        """
+        Czy SN był już testowany w ostatnich DUPLICATE_LOOKBACK_DAYS dniach.
 
-        for entry in self._recent_results:
-            if entry["serial"].upper() == serial.upper():
-                return {"found": True, "where": "session",
-                        "last_time": entry["time"], "last_result": entry["result"]}
+        POPRAWKA: wcześniej sprawdzane było tylko 5 ostatnich wyników ekranu
+        oraz pliki TXT w folderze IFS z bieżącej zmiany. IFS zabiera raporty
+        z tego folderu, więc sztuka testowana wcześniej (poza 5 ostatnimi)
+        nie była rozpoznawana. Teraz źródłem jest dziennik wyników —
+        wszystkie stanowiska, niezależnie od IFS i od zmiany.
+        """
+        serial = (serial or "").strip().upper()
+        since = datetime.now() - timedelta(days=self._lookback_days())
 
+        # 1. Dziennik wyników (wszystkie stanowiska + zaległe wpisy lokalne)
+        if self.stats is not None:
+            try:
+                recs = self.stats.find_serial(serial, since)
+                if recs:
+                    last = recs[-1]
+                    return {"found": True, "where": "journal", "count": len(recs),
+                            "last_time": last.timestamp.strftime("%d.%m.%Y %H:%M"),
+                            "last_result": last.result, "station": last.station,
+                            "operator": last.operator}
+            except Exception as e:
+                print(f"[DUP] Błąd odczytu dziennika: {e}")
+
+        # 2. Bieżąca sesja (gdy dziennik niedostępny)
+        for entry in reversed(list(self._recent_results)):
+            if str(entry.get("serial", "")).upper() == serial:
+                return {"found": True, "where": "session", "count": 1,
+                        "last_time": entry["time"], "last_result": entry["result"],
+                        "station": "", "operator": ""}
+
+        # 3. Raporty TXT jeszcze nieodebrane przez IFS (np. ze stanowisk ze
+        #    starszą wersją aplikacji, która nie prowadzi dziennika).
         log_dir = getattr(self.config, "LOG_DIR", "logs")
         if not os.path.isdir(log_dir):
-            return empty
-
-        shift_start = self.shift_stats.shift_start if self.shift_stats else None
-        shift_end   = self.shift_stats.shift_end if self.shift_stats else None
-
+            return {"found": False}
         pattern = re.compile(
-            r'^' + re.escape(serial.upper()) + r'_(\d{14})(?:_\d+)?\.txt$',
-            re.IGNORECASE)
-
+            r'^' + re.escape(serial) + r'_(\d{14})(?:_\d+)?\.txt$', re.IGNORECASE)
         matches = []
         try:
             for fname in os.listdir(log_dir):
@@ -1566,75 +1788,102 @@ class TestScreen:
                     ts = datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
                 except ValueError:
                     continue
-                if shift_start and shift_end and not (shift_start <= ts < shift_end):
-                    continue
-                matches.append((ts, fname))
+                if ts >= since:
+                    matches.append((ts, fname))
         except Exception as e:
             print(f"[DUP] Błąd przeglądania logów: {e}")
-            return empty
-
+            return {"found": False}
         if not matches:
-            return empty
+            return {"found": False}
 
-        matches.sort(key=lambda x: x[0], reverse=True)
-        latest_ts, latest_fname = matches[0]
-
-        last_result = None
-        try:
-            with open(os.path.join(log_dir, latest_fname),
-                      encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.strip().lower().startswith("total result:"):
-                        val = line.split(":", 1)[-1].strip().upper()
-                        last_result = "PASS" if val == "PASS" else "FAIL"
-                        break
-        except Exception:
-            pass
-
-        return {"found": True, "where": "logs",
+        matches.sort(key=lambda x: x[0])
+        latest_ts, latest_fname = matches[-1]
+        from shift_stats import parse_result_from_file
+        return {"found": True, "where": "logs", "count": len(matches),
                 "last_time": latest_ts.strftime("%d.%m.%Y %H:%M"),
-                "last_result": last_result}
+                "last_result": parse_result_from_file(
+                    os.path.join(log_dir, latest_fname)),
+                "station": "", "operator": ""}
 
     def _check_duplicate_async(self, serial: str):
-        """Sprawdza duplikat SN w tle — nie blokuje GUI ani startu testu."""
+        """Sprawdza SN w tle — nie blokuje GUI."""
         try:
             dup = self.check_serial_duplicate(serial)
         except Exception as e:
             print(f"[DUP] Błąd sprawdzania duplikatu: {e}")
             dup = {"found": False}
-
-        self._current_sn_is_duplicate = bool(dup.get("found"))
         self._ui(self._after_duplicate_check, serial, dup)
 
     def _after_duplicate_check(self, serial: str, dup: dict):
-        if self._closed or self.test_running:
+        if self._closed:
+            return
+        if serial != self.serial_number:
+            return          # wynik dla SN, który został już zmieniony
+        self._sn_check_pending = False
+        if self.test_running:
             return
 
         if not dup.get("found"):
-            self._maybe_start_test()
+            self._current_sn_is_duplicate = False
+            self._update_sn_label()
+            if self._pending_start:
+                self._maybe_start_test()
+            else:
+                self._refresh_start_button()
             return
 
-        where_txt  = ("tej zmiany" if dup.get("where") == "session"
-                      else f"logów ({dup.get('last_time')})")
-        result_txt = f" (wynik: {dup.get('last_result')})" if dup.get("last_result") else ""
+        count = int(dup.get("count") or 1)
+        details = f"Ostatni test: {dup.get('last_time')}"
+        if dup.get("station"):
+            details += f", stanowisko {dup['station']}"
+        if dup.get("operator"):
+            details += f", operator {dup['operator']}"
+        if dup.get("last_result"):
+            details += f" — wynik {dup['last_result']}"
 
         self._cfg(self.status_label,
-                  text=f"⚠ DUPLIKAT: SN {serial} był już testowany — "
-                       f"{where_txt}{result_txt}",
+                  text=f"⚠ RETEST? SN {serial} był już testowany ({count}×). {details}",
                   fg="#E65100")
+        try:
+            self.parent.bell()
+        except Exception:
+            pass
 
-        answer = messagebox.askyesno(
-            "Duplikat SN!",
-            f"SN {serial} był już testowany w tej zmianie!\n"
-            f"{where_txt}{result_txt}\n\nNa pewno chcesz kontynuować?",
-            parent=self.parent)
+        self._dup_prompt_open = True
+        try:
+            answer = messagebox.askyesno(
+                "Retest — SN był już testowany",
+                f"SN {serial} był już testowany {count}× "
+                f"(ostatnie {self._lookback_days()} dni).\n\n"
+                f"{details}\n\n"
+                "Czy to RETEST tej sztuki?\n\n"
+                "TAK — test zostanie wykonany i policzony jako RETEST\n"
+                "NIE — anuluj i zeskanuj inny numer seryjny",
+                icon="warning", parent=self.parent)
+        finally:
+            self._dup_prompt_open = False
+
+        if self._closed or serial != self.serial_number:
+            return
 
         if answer:
-            self._maybe_start_test()
+            self._current_sn_is_duplicate = True
+            self._update_sn_label()
+            self._cfg(self.status_label,
+                      text=f"↻ RETEST potwierdzony — SN {serial}. "
+                           + ("Zamknij klapę lub START, aby rozpocząć."
+                              if not self._pending_start else ""),
+                      fg="#E65100")
+            if self._pending_start:
+                self._maybe_start_test()
+            else:
+                self._refresh_start_button()
         else:
             self._current_sn_is_duplicate = False
             # Odrzucony SN nie może zostać przetestowany po zamknięciu okna.
             self._serial_consumed = True
+            self._pending_start = False
+            self._refresh_start_button()
             self._cfg(self.status_label,
                       text="Test anulowany — zeskanuj inny numer seryjny",
                       fg="#666666")
@@ -1670,7 +1919,7 @@ class TestScreen:
         self._current_sn_is_duplicate = False
         self._serial_consumed = False
         self.serial_number = new_serial
-        self._cfg(self.sn_display_label, text=self.serial_number)
+        self._update_sn_label()
 
         # Reset widoku pomiarów
         self.test_result = None
@@ -1696,8 +1945,10 @@ class TestScreen:
             pass
         self.sn_dialog = None
 
-        threading.Thread(target=self._check_duplicate_async,
-                         args=(new_serial,), daemon=True).start()
+        # Zatwierdzenie SN = zamiar startu: test ruszy po sprawdzeniu SN
+        # (i ewentualnym potwierdzeniu retestu), gdy klapa będzie zamknięta.
+        self._pending_start = True
+        self._begin_serial_check(new_serial)
         return True
 
     def show_result_and_next_serial(self, result, data):
@@ -1800,8 +2051,8 @@ class TestScreen:
         if not self.test_running:
             self._cfg(self.next_sn_button, state="normal")
             self._cfg(self.back_button, state="normal")
+            self._refresh_start_button()
             if self._serial_consumed:
-                self._cfg(self.start_button, state="disabled")
                 self._cfg(self.status_label,
                           text="➜ Kliknij „Następny SN”, aby zeskanować kolejną sztukę",
                           fg="#666666")
@@ -1849,4 +2100,4 @@ class TestScreen:
 
 # Zgodność wsteczna dla ewentualnych importów zewnętrznych
 _get_current_shift = get_current_shift
-_parse_shift_file = parse_shift_file
+from shift_stats import parse_shift_file as _parse_shift_file  # noqa: E402,F401

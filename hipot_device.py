@@ -440,6 +440,14 @@ class ChromaHiPotDevice:
                                "measured_current_ma": 0.0,
                                "real_current_ma": 0.0}
 
+    def step_count(self) -> Optional[int]:
+        """Liczba kroków programu w urządzeniu albo None (brak/nieczytelna odpowiedź)."""
+        try:
+            parts = self._parse(self.query("SAFEty:SNUMber?"))
+            return int(float(parts[0])) if parts else None
+        except (ValueError, IndexError):
+            return None
+
     def clear_steps(self) -> bool:
         try:
             num_steps = self.query("SAFEty:SNUMber?")

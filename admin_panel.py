@@ -587,17 +587,22 @@ class AdminPanel:
             value=str(getattr(self.config, "TEST_TIMEOUT", 300)))
         setting(9, "Timeout testu [s]:", self.timeout_var, entry_type="entry")
 
+        self.lookback_var = tk.StringVar(
+            value=str(getattr(self.config, "DUPLICATE_LOOKBACK_DAYS", 7)))
+        setting(10, "Wykrywanie retestu — dni wstecz:", self.lookback_var,
+                entry_type="entry")
+
         self.test_rs232_btn = tk.Button(
             content, text="Testuj połączenie RS232",
             bg=self.config.COLOR_PRIMARY, fg=self.config.COLOR_WHITE,
             font=("Arial", 10, "bold"), relief=tk.FLAT, cursor="hand2",
             command=self._test_rs232)
-        self.test_rs232_btn.grid(row=10, column=0, columnspan=2, pady=20,
+        self.test_rs232_btn.grid(row=11, column=0, columnspan=2, pady=20,
                                  sticky="w", padx=20)
 
         self.connection_status_label = tk.Label(
             content, text="", bg=self.config.COLOR_WHITE, font=("Arial", 10))
-        self.connection_status_label.grid(row=11, column=0, columnspan=2,
+        self.connection_status_label.grid(row=12, column=0, columnspan=2,
                                           sticky="w", padx=20)
 
     def _test_rs232(self):
@@ -1041,14 +1046,16 @@ class AdminPanel:
         try:
             baudrate = int(self.baudrate_var.get())
             timeout  = int(self.timeout_var.get())
+            lookback = int(self.lookback_var.get())
         except ValueError:
-            messagebox.showerror("Błąd", "Baud rate i timeout muszą być liczbami!",
-                                 parent=self.window)
+            messagebox.showerror("Błąd", "Baud rate, timeout i liczba dni muszą "
+                                 "być liczbami całkowitymi!", parent=self.window)
             return
-        if baudrate <= 0 or not (5 <= timeout <= 3600):
+        if baudrate <= 0 or not (5 <= timeout <= 3600) or not (1 <= lookback <= 365):
             messagebox.showerror("Błąd",
                                  "Baud rate musi być dodatni, timeout w zakresie "
-                                 "5–3600 s.", parent=self.window)
+                                 "5–3600 s, wykrywanie retestu 1–365 dni.",
+                                 parent=self.window)
             return
 
         self.config.DEFAULT_COM_PORT     = port
@@ -1057,6 +1064,7 @@ class AdminPanel:
         self.config.DEFAULT_FLOW_CONTROL = self.flow_ctrl_var.get()
         self.config.AUTO_SAVE_RESULTS    = bool(self.auto_save_var.get())
         self.config.TEST_TIMEOUT         = timeout
+        self.config.DUPLICATE_LOOKBACK_DAYS = lookback
 
         if self.settings.save_config(self.config):
             messagebox.showinfo("Zapisano", "Konfiguracja została zapisana!",

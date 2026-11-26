@@ -34,6 +34,8 @@ class Config:
     AUTO_SAVE_RESULTS = True
     TEST_TIMEOUT      = 300      # [s] twardy limit czasu jednego testu
     LOG_DIR           = "logs"
+    # Ile dni wstecz szukać SN w dzienniku wyników, żeby zapytać o retest.
+    DUPLICATE_LOOKBACK_DAYS = 7
 
     # Autoryzowani operatorzy (fallback — nadpisywane z operators.json)
     AUTHORIZED_USERS = [

@@ -114,6 +114,8 @@ class SettingsManager:
             config_obj.AUTO_SAVE_RESULTS = bool(gen.get("auto_save_results", config_obj.AUTO_SAVE_RESULTS))
             config_obj.TEST_TIMEOUT      = int(gen.get("test_timeout",       config_obj.TEST_TIMEOUT))
             config_obj.LOG_DIR           = gen.get("log_dir",                config_obj.LOG_DIR)
+            config_obj.DUPLICATE_LOOKBACK_DAYS = max(1, int(gen.get(
+                "duplicate_lookback_days", getattr(config_obj, "DUPLICATE_LOOKBACK_DAYS", 7))))
         except Exception as e:
             # Uszkodzony wpis nie może wywalić startu aplikacji —
             # zostajemy przy wartościach domyślnych z klasy Config.
@@ -135,6 +137,7 @@ class SettingsManager:
                     "auto_save_results": bool(getattr(config_obj, "AUTO_SAVE_RESULTS", True)),
                     "test_timeout":      int(getattr(config_obj, "TEST_TIMEOUT", 300)),
                     "log_dir":           getattr(config_obj, "LOG_DIR", "logs"),
+                    "duplicate_lookback_days": int(getattr(config_obj, "DUPLICATE_LOOKBACK_DAYS", 7)),
                 }
             }
             _atomic_write_json(CONFIG_FILE, data)

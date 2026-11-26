@@ -11,6 +11,7 @@
   "general": {
     "auto_save_results": true,
     "test_timeout": 300,
-    "log_dir": "\\\\tpdc02s131\\Uploads\\#183153_Hipot_Test_for_HUB\\In\\Report"
+    "log_dir": "\\\\tpdc02s131\\Uploads\\#183153_Hipot_Test_for_HUB\\In\\Report",
+    "duplicate_lookback_days": 7
   }
 }

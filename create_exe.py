@@ -100,6 +100,7 @@ def main():
         "--hidden-import=settings_manager",
         "--hidden-import=stats_manager",
         "--hidden-import=shift_stats",
+        "--hidden-import=result_validator",
     ]
 
     # POPRAWKA: opcje muszą stać PRZED plikiem wejściowym — poprzednio
@@ -121,7 +122,8 @@ def main():
             print(f"    Uruchamiaj: {os.path.abspath(exe_path)}")
             print(f"    Rozmiar EXE: {size_mb:.1f} MB")
             print("\n[!] WAŻNE: kopiuj cały folder 'Hi-Pot PSU', nie sam .exe!")
-            print("[!] Pliki config.json / operators.json / models.json powstają")
+            print("[!] Pliki config.json / operators.json / models.json oraz")
+            print("    journal_pending.csv (zaległe wpisy statystyk) powstają")
             print("    OBOK pliku .exe — tam też ich szukaj przy migracji.")
         else:
             print("[+] Build zakończony, szukaj w folderze dist/Hi-Pot PSU/")
