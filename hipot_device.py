@@ -44,6 +44,7 @@ class ChromaHiPotDevice:
 
     CMD_DELAY = 0.08          # przerwa po każdej komendzie (wymóg Chromy)
     READ_TIMEOUT = 2.0
+    RESULT_ATTEMPTS = 4       # próby odczytu wyniku po teście
 
     def __init__(self, port: str = "COM6", baudrate: int = 9600):
         self.port = port
@@ -384,6 +385,16 @@ class ChromaHiPotDevice:
             print(f"[HIPOT] Błąd odczytu pomiarów: {e}")
         return None
 
+    def _judgment_ok(self, resp: Optional[str]) -> bool:
+        parts = self._parse(resp)
+        if not parts:
+            return False
+        try:
+            int(float(parts[0]))
+            return True
+        except ValueError:
+            return False
+
     def get_test_result(self) -> Tuple[str, Dict]:
         """
         Zwraca ('PASS'|'FAIL'|'UNKNOWN', dane).
@@ -393,7 +404,17 @@ class ChromaHiPotDevice:
         Prądy zwracane są w mA (jedno, jednoznaczne miejsce przeliczenia).
         """
         try:
-            judgment_code = self.query("SAFEty:RESult:LAST:JUDG?")
+            # Chroma tuż po zakończeniu testu potrafi przez chwilę nie
+            # odpowiadać albo odpowiedzieć niepełną ramką — do 4 prób,
+            # zanim test zostanie uznany za nieważny.
+            judgment_code = None
+            for attempt in range(1, self.RESULT_ATTEMPTS + 1):
+                judgment_code = self.query("SAFEty:RESult:LAST:JUDG?")
+                if self._judgment_ok(judgment_code):
+                    break
+                print(f"[HIPOT][WYNIK] próba {attempt}/{self.RESULT_ATTEMPTS}: "
+                      f"JUDG? = '{judgment_code}'")
+                time.sleep(0.3)
             output_v      = self.query("SAFEty:RESult:LAST:OMET?")
             measured_i    = self.query("SAFEty:RESult:LAST:MMET?")
             real_i        = self.query("SAFEty:RESult:LAST:RMET?")

@@ -1477,12 +1477,12 @@ class TestScreen:
         if not (device and device.is_open):
             return {"error": "Utracono połączenie z urządzeniem przed odczytem wyniku"}
 
+        # Chwila na zapisanie wyniku w pamięci Chromy po zmianie stanu na STOP.
+        # (Wycofano wysyłanie SAFEty:STOP po każdym teście — zostało dodane
+        # w poprzedniej aktualizacji i od niej pojawiały się testy "nieważne".
+        # STOP jest wysyłany wyłącznie przy przerwaniu i błędach, jak dawniej.)
+        time.sleep(0.25)
         device_result, data = device.get_test_result()
-        # Reset stanu Chromy po teście (HV wyłączone, gotowa na kolejny START).
-        try:
-            device.stop_test()
-        except Exception:
-            pass
 
         p = self.model_info["test_params"]
         model_key = self.model_info["model_key"]

@@ -5,6 +5,7 @@ Główny plik aplikacji
 """
 import os
 import sys
+import threading
 import tkinter as tk
 import traceback
 from datetime import datetime
@@ -35,7 +36,59 @@ def _log_crash(exc_type, exc_value, exc_tb):
         pass
 
 
+class _DebugLog:
+    """
+    Zapis komunikatów diagnostycznych (print) do hipot_debug.log obok
+    aplikacji. W wersji EXE (--windowed) nie ma konsoli — bez tego cała
+    diagnostyka RS232 ([HIPOT], [TEST], ...) przepadała.
+    Plik rotowany: po MAX_BYTES poprzedni zostaje jako hipot_debug.log.1.
+    """
+    MAX_BYTES = 2 * 1024 * 1024
+
+    def __init__(self, path, original=None):
+        self.path = path
+        self.original = original
+        self._lock = threading.Lock()
+        self._line_start = True
+
+    def write(self, text):
+        if self.original is not None:
+            try:
+                self.original.write(text)
+            except Exception:
+                pass
+        if not text:
+            return 0
+        with self._lock:
+            try:
+                if os.path.exists(self.path) and os.path.getsize(self.path) > self.MAX_BYTES:
+                    os.replace(self.path, self.path + ".1")
+                out = []
+                for chunk in text.splitlines(keepends=True):
+                    if self._line_start:
+                        out.append(f"{datetime.now():%Y-%m-%d %H:%M:%S.%f}"[:-3] + " ")
+                    out.append(chunk)
+                    self._line_start = chunk.endswith("\n")
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write("".join(out))
+            except Exception:
+                pass
+        return len(text)
+
+    def flush(self):
+        if self.original is not None:
+            try:
+                self.original.flush()
+            except Exception:
+                pass
+
+
 def main():
+    log = data_path("hipot_debug.log")
+    sys.stdout = _DebugLog(log, sys.stdout)
+    sys.stderr = _DebugLog(log, sys.stderr)
+    print(f"===== Start aplikacji {datetime.now():%Y-%m-%d %H:%M:%S} =====")
+
     sys.excepthook = _log_crash
 
     root = tk.Tk()
